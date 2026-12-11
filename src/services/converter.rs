@@ -370,6 +370,8 @@ Do not use JSON tool calls. Use the XML format above.";
         }
     }
 
+    let messages = normalize_instruction_roles(messages);
+
     let response_format = req
         .text
         .as_ref()
@@ -760,6 +762,49 @@ fn extract_tool_message_body(content: &ResponseContent) -> Result<String, String
             }
         }
     }
+}
+
+/// Send the Responses API's `developer` role as `system`, the role every Chat Completions
+/// backend knows (some upstreams reject `developer` outright). Several chat templates also
+/// accept a system message only at the start, so the leading system and developer messages
+/// (the instructions included) become one system message when their content is text.
+fn normalize_instruction_roles(messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    let is_instruction = |m: &ChatMessage| m.role == "system" || m.role == "developer";
+    let leading = messages.iter().take_while(|m| is_instruction(m)).count();
+    let leading_text: Option<Vec<String>> = messages[..leading]
+        .iter()
+        .map(|m| {
+            m.content
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+
+    let mut normalized = Vec::with_capacity(messages.len());
+    let mut merged_count = 0;
+    if let Some(texts) = leading_text.filter(|_| leading > 1) {
+        let merged = texts
+            .into_iter()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        normalized.push(ChatMessage {
+            role: "system".to_string(),
+            content: Some(json!(merged)),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        });
+        merged_count = leading;
+    }
+    normalized.extend(messages.into_iter().skip(merged_count).map(|mut m| {
+        if m.role == "developer" {
+            m.role = "system".to_string();
+        }
+        m
+    }));
+    normalized
 }
 
 /// Translate Chat Completions finish_reason to Responses API status
@@ -1168,5 +1213,102 @@ mod tests {
 
         let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(roles, vec!["user", "assistant", "tool", "user"], "{messages:#?}");
+    }
+
+    fn all_messages_for(body: Value) -> Vec<Value> {
+        let req: ResponseRequest =
+            serde_json::from_value(body).expect("request body should deserialize");
+        let chat = convert_to_chat_completions(&req, true).expect("conversion should succeed");
+        chat.messages
+            .iter()
+            .map(|m| serde_json::to_value(m).expect("message should serialize"))
+            .collect()
+    }
+
+    fn roles(messages: &[Value]) -> Vec<&str> {
+        messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect()
+    }
+
+    /// Codex sends `instructions` plus `developer` messages before the user turn. Some
+    /// upstreams reject `developer` ("developer is not one of ['system', 'assistant', 'user',
+    /// 'tool', 'function']") and some chat templates reject a second system message
+    /// ("System message must be at the beginning."), so they become one system message.
+    #[test]
+    fn leading_instructions_and_developer_messages_become_one_system_message() {
+        let messages = all_messages_for(json!({
+            "model": "moonshotai/Kimi-K2.7-Code",
+            "instructions": "You are a coding agent.",
+            "input": [
+                {"type": "message", "role": "developer",
+                 "content": [{"type": "input_text", "text": "Sandbox: workspace-write."}]},
+                {"type": "message", "role": "developer", "content": "Skills: none."},
+                {"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": "Fix the bug."}]}
+            ]
+        }));
+
+        assert_eq!(roles(&messages), vec!["system", "user"], "{messages:#?}");
+        assert_eq!(
+            messages[0]["content"],
+            "You are a coding agent.\n\nSandbox: workspace-write.\n\nSkills: none."
+        );
+    }
+
+    #[test]
+    fn a_later_developer_message_is_sent_as_system() {
+        let messages = all_messages_for(json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "hi"},
+                {"type": "message", "role": "assistant", "content": "hello"},
+                {"type": "message", "role": "developer", "content": "Approval mode changed."},
+                {"type": "message", "role": "user", "content": "go on"}
+            ]
+        }));
+
+        assert_eq!(
+            roles(&messages),
+            vec!["user", "assistant", "system", "user"],
+            "{messages:#?}"
+        );
+        assert_eq!(messages[2]["content"], "Approval mode changed.");
+    }
+
+    #[test]
+    fn a_leading_developer_message_with_an_image_is_renamed_not_merged() {
+        let messages = all_messages_for(json!({
+            "model": "m",
+            "instructions": "Be brief.",
+            "input": [
+                {"type": "message", "role": "developer", "content": [
+                    {"type": "input_text", "text": "Reference:"},
+                    {"type": "input_image", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                ]},
+                {"type": "message", "role": "user", "content": "hi"}
+            ]
+        }));
+
+        assert_eq!(
+            roles(&messages),
+            vec!["system", "system", "user"],
+            "{messages:#?}"
+        );
+        assert_eq!(messages[0]["content"], "Be brief.");
+        assert!(messages[1]["content"].is_array());
+    }
+
+    #[test]
+    fn requests_without_developer_messages_are_unchanged() {
+        let messages = all_messages_for(json!({
+            "model": "m",
+            "instructions": "Be brief.",
+            "input": [{"type": "message", "role": "user", "content": "hi"}]
+        }));
+
+        assert_eq!(roles(&messages), vec!["system", "user"]);
+        assert_eq!(messages[0]["content"], "Be brief.");
     }
 }
