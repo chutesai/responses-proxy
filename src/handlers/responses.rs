@@ -1234,9 +1234,12 @@ pub async fn create_response(
                     // Handle tool_calls (function calling)
                     if let Some(tool_calls_delta) = &delta.tool_calls {
                         for tc in tool_calls_delta {
+                            // Some backends repeat `"id": ""` and `"name": ""` in the
+                            // argument deltas that follow the first one; those carry no value.
+                            let delta_id = tc.id.as_deref().filter(|id| !id.is_empty());
                             let call_state = tool_calls.entry(tc.index).or_insert_with(|| {
                                 let fallback_id = format!("call_{}_{}", request_id, tc.index);
-                                let call_id = tc.id.clone().unwrap_or_else(|| fallback_id.clone());
+                                let call_id = delta_id.map(str::to_owned).unwrap_or(fallback_id);
                                 ToolCallState {
                                     call_id: call_id.clone(),
                                     item_id: call_id,
@@ -1253,9 +1256,9 @@ pub async fn create_response(
                             });
 
                             // Update ID if provided
-                            if let Some(ref id) = tc.id {
-                                call_state.call_id = id.clone();
-                                call_state.item_id = id.clone();
+                            if let Some(id) = delta_id {
+                                call_state.call_id = id.to_owned();
+                                call_state.item_id = id.to_owned();
                             }
 
                             // Update type if provided
@@ -1266,7 +1269,7 @@ pub async fn create_response(
                             // Handle function call delta
                             if let Some(ref func) = tc.function {
                                 // Update name if provided
-                                if let Some(ref name) = func.name {
+                                if let Some(name) = func.name.as_ref().filter(|n| !n.is_empty()) {
                                     call_state.name = Some(name.clone());
 
                                     // Send output_item.added when we first get the function name
@@ -2197,6 +2200,21 @@ mod tests {
             model => {
                 let body = if model == "midstream-error" {
                     sse_body(&[json!({"error": {"message": "engine crashed"}})])
+                } else if model == "split-tool-call" {
+                    // As Kimi-K2.7-Code streams a call: the argument delta repeats
+                    // "id": "" and "name": "".
+                    let call = |id: &str, name: &str, args: &str| {
+                        json!([{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
+                            "function": {"name": name, "arguments": args}}]}}])
+                    };
+                    sse_body(&[
+                        chunk(call("call_abc", "exec_command", ""), None),
+                        chunk(call("", "", "{\"cmd\": \"ls\"}"), None),
+                        chunk(
+                            json!([{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]),
+                            None,
+                        ),
+                    ])
                 } else {
                     sse_body(&[
                         chunk(
@@ -2384,6 +2402,28 @@ mod tests {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(app.circuit_breaker.read().await.is_open);
+    }
+
+    #[tokio::test]
+    async fn empty_id_and_name_in_later_tool_call_deltas_are_ignored() {
+        let (app, _) = test_app(false).await;
+        let (status, _, body) = call(
+            &app,
+            json!({"model": "split-tool-call", "input": "list files", "stream": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        let response: Value = serde_json::from_str(&body).unwrap();
+        let call = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("function_call output item");
+        assert_eq!(call["name"], "exec_command");
+        assert_eq!(call["call_id"], "call_abc");
+        assert_eq!(call["arguments"], "{\"cmd\": \"ls\"}");
     }
 
     #[tokio::test]
