@@ -1,9 +1,12 @@
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    response::sse::{Event, Sse},
+    response::{
+        sse::{Event, Sse},
+        IntoResponse, Json,
+    },
 };
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use serde_json::Value;
 use std::{
     convert::Infallible,
@@ -82,7 +85,7 @@ impl EventSequencer {
 
 /// Helper to serialize, log, and dispatch stream events
 async fn dispatch_event(
-    tx: &tokio::sync::mpsc::Sender<Event>,
+    tx: &tokio::sync::mpsc::Sender<String>,
     sequencer: &mut EventSequencer,
     response_id: &str,
     request_id: &str,
@@ -92,7 +95,7 @@ async fn dispatch_event(
     match sequencer.prepare(event, response_id) {
         Ok((json, sequence_number)) => {
             dump_stream_event(&json, request_id, sequence_number);
-            let _ = tx.send(Event::default().data(json)).await;
+            let _ = tx.send(json).await;
         }
         Err(err) => {
             log::error!("❌ Failed to serialize stream event {}: {err}", event_type);
@@ -101,7 +104,7 @@ async fn dispatch_event(
 }
 
 async fn emit_tool_call_begin_events(
-    tx: &tokio::sync::mpsc::Sender<Event>,
+    tx: &tokio::sync::mpsc::Sender<String>,
     sequencer: &mut EventSequencer,
     response_id: &str,
     request_id: &str,
@@ -163,7 +166,7 @@ async fn emit_tool_call_begin_events(
 }
 
 async fn emit_tool_call_delta_events(
-    tx: &tokio::sync::mpsc::Sender<Event>,
+    tx: &tokio::sync::mpsc::Sender<String>,
     sequencer: &mut EventSequencer,
     response_id: &str,
     request_id: &str,
@@ -216,7 +219,7 @@ async fn emit_tool_call_delta_events(
 }
 
 async fn emit_tool_call_end_event(
-    tx: &tokio::sync::mpsc::Sender<Event>,
+    tx: &tokio::sync::mpsc::Sender<String>,
     sequencer: &mut EventSequencer,
     response_id: &str,
     request_id: &str,
@@ -312,13 +315,7 @@ pub async fn create_response(
     State(app): State<App>,
     headers: HeaderMap,
     body: String,
-) -> Result<
-    (
-        HeaderMap,
-        Sse<impl Stream<Item = Result<Event, Infallible>>>,
-    ),
-    (StatusCode, &'static str),
-> {
+) -> Result<axum::response::Response, (StatusCode, &'static str)> {
     let request_start = SystemTime::now();
     let request_id = format!(
         "{:x}",
@@ -356,6 +353,10 @@ pub async fn create_response(
     if is_chat_completions_format {
         log::info!("📨 Detected Chat Completions format request (using messages field)");
     }
+
+    // As in the OpenAI Responses API, a response streams only with `stream: true`; otherwise
+    // the final Response object is returned as one JSON body. The backend always streams.
+    let client_wants_stream = req.stream.unwrap_or(false);
 
     if req.store.unwrap_or(false) {
         log::warn!("⚠️  'store' flag requested but persistence is not supported; ignoring");
@@ -591,7 +592,11 @@ pub async fn create_response(
 
     // Handle non-success responses
     if !status.is_success() {
-        record_circuit_breaker_failure(app.circuit_breaker.clone());
+        // Client errors (bad key, unknown model, balance, per-user rate limits, rejected
+        // parameters) say nothing about backend health; only 5xx answers count.
+        if status.is_server_error() {
+            record_circuit_breaker_failure(app.circuit_breaker.clone());
+        }
 
         let error_body = read_bounded_error(res).await;
 
@@ -603,8 +608,19 @@ pub async fn create_response(
             error_body.len()
         );
 
+        if !client_wants_stream {
+            let mut message = backend_error_message(&error_body);
+            if status == StatusCode::NOT_FOUND {
+                let models = get_available_models(&app).await;
+                if !models.is_empty() {
+                    message = build_model_list_content(&backend_model_for_error, &models);
+                }
+            }
+            return Ok(openai_error_response(status, &message));
+        }
+
         // Create error stream for non-success responses
-        let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
 
         // Handle 404 with model list
         if status == StatusCode::NOT_FOUND {
@@ -643,13 +659,12 @@ pub async fn create_response(
         out_headers.insert("x-accel-buffering", "no".parse().unwrap());
         out_headers.insert("content-type", "text/event-stream".parse().unwrap());
 
-        let stream = ReceiverStream::new(rx).map(Ok::<Event, Infallible>);
-        return Ok((out_headers, Sse::new(stream)));
+        return Ok(sse_response(out_headers, rx));
     }
 
     log::info!("✅ Backend responded successfully ({})", status);
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
     let model_for_response = Arc::clone(&backend_model);
 
     // Clone request parameters to echo back in response
@@ -881,6 +896,17 @@ pub async fn create_response(
                     break;
                 }
 
+                // Capture usage if provided. With include_usage it arrives in a final chunk
+                // with empty choices, so read it before skipping those.
+                if let Some(usage) = &chunk.usage {
+                    if let Some(prompt) = usage.prompt_tokens {
+                        total_input_tokens = prompt;
+                    }
+                    if let Some(completion) = usage.completion_tokens {
+                        total_output_tokens = completion;
+                    }
+                }
+
                 if chunk.choices.is_empty() {
                     continue;
                 }
@@ -895,16 +921,6 @@ pub async fn create_response(
                         reason,
                         final_status
                     );
-                }
-
-                // Capture usage if provided
-                if let Some(usage) = &chunk.usage {
-                    if let Some(prompt) = usage.prompt_tokens {
-                        total_input_tokens = prompt;
-                    }
-                    if let Some(completion) = usage.completion_tokens {
-                        total_output_tokens = completion;
-                    }
                 }
 
                 // Handle complete message (non-streaming fallback)
@@ -1779,8 +1795,96 @@ pub async fn create_response(
     out_headers.insert("x-accel-buffering", "no".parse().unwrap());
     out_headers.insert("content-type", "text/event-stream".parse().unwrap());
 
-    let stream = ReceiverStream::new(rx).map(Ok::<Event, Infallible>);
-    Ok((out_headers, Sse::new(stream)))
+    if !client_wants_stream {
+        return Ok(collect_final_response(rx).await);
+    }
+    Ok(sse_response(out_headers, rx))
+}
+
+fn sse_response(
+    headers: HeaderMap,
+    rx: tokio::sync::mpsc::Receiver<String>,
+) -> axum::response::Response {
+    let stream =
+        ReceiverStream::new(rx).map(|json| Ok::<Event, Infallible>(Event::default().data(json)));
+    (headers, Sse::new(stream)).into_response()
+}
+
+/// OpenAI-style error body, `{"error": {"message", "type", "param", "code"}}`.
+fn openai_error_response(status: StatusCode, message: &str) -> axum::response::Response {
+    let error_type = if status.is_server_error() {
+        "server_error"
+    } else {
+        "invalid_request_error"
+    };
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": error_type,
+            "param": Value::Null,
+            "code": Value::Null,
+        }
+    });
+    (status, Json(body)).into_response()
+}
+
+/// The message in a backend error body: OpenAI-style `{"error": {"message": ...}}`, or the
+/// backend's own `{"detail": "..."}` and `{"error": "..."}`.
+fn backend_error_message(raw: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(raw).ok();
+    let message = parsed.as_ref().and_then(|value| {
+        value
+            .get("error")
+            .and_then(|err| err.get("message"))
+            .or_else(|| value.get("detail"))
+            .or_else(|| value.get("error"))
+            .or_else(|| value.get("message"))
+            .and_then(Value::as_str)
+    });
+    match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(message) => message.to_string(),
+        None if raw.trim().is_empty() => "Unknown backend error".to_string(),
+        None => raw.trim().to_string(),
+    }
+}
+
+/// For a request without `stream: true`: wait for the stream to finish and return its final
+/// Response object as JSON. A response that failed mid-stream is an error.
+async fn collect_final_response(
+    mut rx: tokio::sync::mpsc::Receiver<String>,
+) -> axum::response::Response {
+    let mut final_response: Option<Value> = None;
+    while let Some(json) = rx.recv().await {
+        if !json.contains("\"response.") {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(&json) else {
+            continue;
+        };
+        if matches!(
+            event.get("type").and_then(Value::as_str),
+            Some("response.completed" | "response.failed" | "response.incomplete")
+        ) {
+            final_response = event.get("response").cloned();
+        }
+    }
+
+    match final_response {
+        Some(response) if response.get("status").and_then(Value::as_str) != Some("failed") => {
+            (StatusCode::OK, Json(response)).into_response()
+        }
+        Some(response) => {
+            let message = response
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("The backend failed while generating the response");
+            openai_error_response(StatusCode::BAD_GATEWAY, message)
+        }
+        None => openai_error_response(
+            StatusCode::BAD_GATEWAY,
+            "The backend stream ended without a response",
+        ),
+    }
 }
 
 /// Estimate size of input content to prevent memory exhaustion
@@ -1970,7 +2074,7 @@ async fn read_bounded_error(res: reqwest::Response) -> String {
 
 /// Create an error response as a channel sender
 fn send_error_response(
-    tx: tokio::sync::mpsc::Sender<Event>,
+    tx: tokio::sync::mpsc::Sender<String>,
     model: String,
     error_message: String,
     error_code: String,
@@ -2035,7 +2139,281 @@ fn send_error_response(
 
         if let Ok(json) = serde_json::to_string(&error_event) {
             dump_stream_event(&json, "error", 1);
-            let _ = tx.send(Event::default().data(json)).await;
+            let _ = tx.send(json).await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::CircuitBreakerState;
+    use axum::{
+        body::to_bytes,
+        routing::{get, post},
+        Router,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::RwLock;
+
+    type Captured = Arc<RwLock<Vec<Value>>>;
+
+    fn sse_body(chunks: &[Value]) -> String {
+        chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect::<String>()
+            + "data: [DONE]\n\n"
+    }
+
+    fn chunk(choices: Value, usage: Option<Value>) -> Value {
+        let mut c =
+            json!({"id": "c", "object": "chat.completion.chunk", "model": "m", "choices": choices});
+        if let Some(usage) = usage {
+            c["usage"] = usage;
+        }
+        c
+    }
+
+    /// The backend's answer by model: "ok-model" streams "hello" with usage only in a final
+    /// chunk with empty choices (OpenAI semantics); the others fail as named.
+    async fn backend(Json(payload): Json<Value>, captured: Captured) -> axum::response::Response {
+        captured.write().await.push(payload.clone());
+        let error = |status: StatusCode, body: Value| (status, Json(body)).into_response();
+        match payload["model"].as_str().unwrap_or_default() {
+            "auth-fail" => error(
+                StatusCode::UNAUTHORIZED,
+                json!({"detail": "Authentication required."}),
+            ),
+            "bad-request" => error(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "rejected parameter", "type": "invalid_request_error"}}),
+            ),
+            "server-fail" => error(
+                StatusCode::BAD_GATEWAY,
+                json!({"detail": "upstream failed"}),
+            ),
+            model => {
+                let body = if model == "midstream-error" {
+                    sse_body(&[json!({"error": {"message": "engine crashed"}})])
+                } else {
+                    sse_body(&[
+                        chunk(
+                            json!([{"index": 0, "delta": {"role": "assistant", "content": "hel"}}]),
+                            None,
+                        ),
+                        chunk(json!([{"index": 0, "delta": {"content": "lo"}}]), None),
+                        chunk(
+                            json!([{"index": 0, "delta": {}, "finish_reason": "stop"}]),
+                            None,
+                        ),
+                        chunk(
+                            json!([]),
+                            Some(
+                                json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18}),
+                            ),
+                        ),
+                    ])
+                };
+                ([("content-type", "text/event-stream")], body).into_response()
+            }
+        }
+    }
+
+    async fn test_app(breaker_enabled: bool) -> (App, Captured) {
+        let captured: Captured = Arc::new(RwLock::new(Vec::new()));
+        let for_route = captured.clone();
+        let router = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({"data": [{"id": "ok-model", "supported_features": ["tools"]}]}))
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |payload: Json<Value>| backend(payload, for_route.clone())),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let app = App {
+            client: reqwest::Client::new(),
+            backend_url: format!("http://{addr}/v1/chat/completions"),
+            backend_host_header: None,
+            models_cache: Arc::new(RwLock::new(Some(vec![]))),
+            circuit_breaker: Arc::new(RwLock::new(CircuitBreakerState::new(breaker_enabled))),
+        };
+        (app, captured)
+    }
+
+    fn auth() -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer test".parse().unwrap());
+        headers
+    }
+
+    async fn call(app: &App, body: Value) -> (StatusCode, String, String) {
+        let response = create_response(State(app.clone()), auth(), body.to_string())
+            .await
+            .unwrap();
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8(bytes.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn non_streaming_request_gets_one_json_response() {
+        let (app, captured) = test_app(false).await;
+        for body in [
+            json!({"model": "ok-model", "input": "hi", "stream": false}),
+            json!({"model": "ok-model", "input": "hi"}),
+        ] {
+            let (status, content_type, body) = call(&app, body).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                content_type.starts_with("application/json"),
+                "{content_type}"
+            );
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["object"], "response");
+            assert_eq!(response["status"], "completed");
+            assert_eq!(response["output"][0]["content"][0]["text"], "hello");
+            assert_eq!(response["usage"]["input_tokens"], 11);
+            assert_eq!(response["usage"]["output_tokens"], 7);
+        }
+        // The backend is always asked to stream, with usage in the final chunk.
+        for sent in captured.read().await.iter() {
+            assert_eq!(sent["stream"], true);
+            assert_eq!(sent["stream_options"], json!({"include_usage": true}));
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_request_still_gets_server_sent_events() {
+        let (app, _) = test_app(false).await;
+        let (status, content_type, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            content_type.starts_with("text/event-stream"),
+            "{content_type}"
+        );
+        let completed = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find(|event| event["type"] == "response.completed")
+            .expect("response.completed event");
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 7);
+    }
+
+    #[tokio::test]
+    async fn non_streaming_backend_errors_keep_their_status() {
+        let (app, _) = test_app(false).await;
+        for (model, status, message) in [
+            (
+                "auth-fail",
+                StatusCode::UNAUTHORIZED,
+                "Authentication required.",
+            ),
+            ("bad-request", StatusCode::BAD_REQUEST, "rejected parameter"),
+            ("server-fail", StatusCode::BAD_GATEWAY, "upstream failed"),
+        ] {
+            let (got, content_type, body) = call(
+                &app,
+                json!({"model": model, "input": "hi", "stream": false}),
+            )
+            .await;
+            assert_eq!(got, status, "{model}");
+            assert!(content_type.starts_with("application/json"));
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["message"], message);
+        }
+    }
+
+    #[tokio::test]
+    async fn non_streaming_midstream_failure_is_an_error() {
+        let (app, _) = test_app(false).await;
+        let (status, _, body) = call(
+            &app,
+            json!({"model": "midstream-error", "input": "hi", "stream": false}),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        let error: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(error["error"]["type"], "server_error");
+    }
+
+    #[tokio::test]
+    async fn client_errors_do_not_open_the_circuit_breaker() {
+        let (app, _) = test_app(true).await;
+        for _ in 0..7 {
+            let (status, _, _) = call(
+                &app,
+                json!({"model": "bad-request", "input": "hi", "stream": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!app.circuit_breaker.read().await.is_open);
+
+        for _ in 0..5 {
+            call(
+                &app,
+                json!({"model": "server-fail", "input": "hi", "stream": true}),
+            )
+            .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(app.circuit_breaker.read().await.is_open);
+    }
+
+    #[tokio::test]
+    async fn codex_developer_message_reaches_the_backend_as_system() {
+        let (app, captured) = test_app(false).await;
+        call(
+            &app,
+            json!({
+                "model": "ok-model",
+                "instructions": "You are a coding agent.",
+                "input": [
+                    {"type": "message", "role": "developer",
+                     "content": [{"type": "input_text", "text": "Sandbox: workspace-write."}]},
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "Fix the bug."}]}
+                ],
+                "stream": true
+            }),
+        )
+        .await;
+
+        let sent = captured.read().await;
+        let messages = sent[0]["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user"]);
+        let system = messages[0]["content"].as_str().unwrap();
+        assert!(system.starts_with("You are a coding agent."));
+        assert!(system.ends_with("Sandbox: workspace-write."));
+    }
 }
