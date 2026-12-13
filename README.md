@@ -99,7 +99,7 @@ Logging dumps are gated behind `ENABLE_LOG_VOLUME`; with the flag disabled the p
 
 ## API Surface
 
-- `POST /v1/responses` – Accepts OpenAI Responses payloads, streams SSE events.
+- `POST /v1/responses` – Accepts OpenAI Responses payloads; streams SSE events with `stream: true`, otherwise returns the final Response object as JSON.
 - `GET /health` – Reports circuit breaker status and readiness for load balancers.
 
 Key behaviours:
@@ -115,7 +115,7 @@ Key behaviours:
 
 ## Operational Notes
 
-- Circuit breaker guards backend outages (5 failures → 30s cool-down).
+- Circuit breaker guards backend outages (5 connection failures or 5xx answers → 30s cool-down; client errors don't count).
 - Model list cached in-memory and refreshed every 60 s; casing normalized automatically.
 - Background tasks shut down gracefully on `SIGINT`/`ctrl+c`.
 - IDs for streamed items incorporate the request identifier to prevent cross-request collisions.
