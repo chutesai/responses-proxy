@@ -1,14 +1,17 @@
 use crate::models::{
-    ChatCompletionRequest, ChatFunction, ChatMessage, ChatTool, ContentPart, ResponseContent,
-    ResponseInput, ResponseInputItem, ResponseRequest,
+    ChatCompletionRequest, ChatFunction, ChatMessage, ChatTool, ContentPart, FunctionDef,
+    ResponseContent, ResponseInput, ResponseInputItem, ResponseRequest, Tool,
 };
+use crate::services::tool_names::{backend_prefix, ToolNames};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 
-/// Convert OpenAI Responses API request to Chat Completions format
+/// Convert OpenAI Responses API request to Chat Completions format. The functions of namespace
+/// tools, and calls to them in the input, get their names from `tool_names`.
 pub fn convert_to_chat_completions(
     req: &ResponseRequest,
     supports_native_tools: bool,
+    tool_names: &ToolNames,
 ) -> Result<ChatCompletionRequest, String> {
     let model = req.model.as_ref().ok_or("Model is required")?.clone();
 
@@ -39,7 +42,7 @@ Do not use JSON tool calls. Use the XML format above.";
     let mut system_instructions = req.instructions.clone().unwrap_or_default();
 
     // Only append overrides if tools are actually present or requested
-    if req.tools.is_some() {
+    if let Some(tools) = &req.tools {
         if supports_native_tools {
             system_instructions.push_str(native_tool_override);
         } else {
@@ -47,6 +50,7 @@ Do not use JSON tool calls. Use the XML format above.";
         }
         // Append general guidance
         system_instructions.push_str(file_ops_guidance);
+        system_instructions.push_str(&namespace_descriptions(tools));
     }
 
     // Add instructions as system message if not empty
@@ -245,8 +249,10 @@ Do not use JSON tool calls. Use the XML format above.";
                             call_id,
                             id,
                             name,
+                            namespace,
                             arguments,
                         } => {
+                            let name = &tool_names.backend_name(namespace.as_deref(), name);
                             let call_id = call_id.clone().or_else(|| id.clone()).unwrap_or_else(|| {
                                 synthetic_call_seq += 1;
                                 let generated = format!("call_{}_{}", name, synthetic_call_seq);
@@ -287,6 +293,7 @@ Do not use JSON tool calls. Use the XML format above.";
                             id,
                             output,
                             name,
+                            namespace,
                         } => {
                             // The output may be a plain string, a JSON string carrying Codex's
                             // {"output":"...","metadata":{...}} envelope, or structured JSON.
@@ -301,9 +308,12 @@ Do not use JSON tool calls. Use the XML format above.";
                                 &mut accumulated_reasoning,
                             );
 
+                            let explicit_name = name
+                                .as_deref()
+                                .map(|name| tool_names.backend_name(namespace.as_deref(), name));
                             let (resolved_call_id, resolved_name) = resolve_tool_call(
                                 call_id.as_deref().or(id.as_deref()),
-                                name.as_deref(),
+                                explicit_name.as_deref(),
                                 &mut tool_names_by_call_id,
                                 &mut unmatched_calls,
                             );
@@ -390,12 +400,16 @@ Do not use JSON tool calls. Use the XML format above.";
         (Some(false), None) => (None, None),
     };
 
-    // Convert tools if provided - ONLY function tools are supported
-    // Simply forward tools from the client; no injection needed
+    // Convert tools if provided - ONLY function tools are supported: function tools as they
+    // are, and the function tools of namespace tools under their backend names.
     let tools = if let Some(tools_vec) = req.tools.as_ref() {
-        // Filter to only function tools; others are not supported in Chat Completions API
+        // Other tool types are not supported in Chat Completions API
         let non_function_tools: Vec<_> = tools_vec
             .iter()
+            .flat_map(|t| match t {
+                Tool::Namespace { tools, .. } => tools.iter().collect(),
+                _ => vec![t],
+            })
             .filter(|t| t.type_() != "function")
             .map(|t| t.type_())
             .collect();
@@ -407,24 +421,28 @@ Do not use JSON tool calls. Use the XML format above.";
             );
         }
 
-        tools_vec
-            .iter()
-            .filter_map(|t| {
-                if t.type_() == "function" {
-                    let f = t.function_def();
-                    Some(ChatTool::Function {
-                        type_: "function".to_string(),
-                        function: ChatFunction {
-                            name: f.name.clone(),
-                            description: f.description.clone(),
-                            parameters: f.parameters.clone(),
-                        },
-                    })
-                } else {
-                    None
+        let mut converted = Vec::new();
+        for tool in tools_vec {
+            match tool {
+                Tool::Namespace {
+                    name: namespace,
+                    tools: members,
+                    ..
+                } => {
+                    for member in members.iter().filter(|m| m.type_() == "function") {
+                        let f = member.function_def();
+                        let name = tool_names.backend_name(Some(namespace), &f.name);
+                        converted.push(chat_function_tool(name, f));
+                    }
                 }
-            })
-            .collect::<Vec<_>>()
+                _ if tool.type_() == "function" => {
+                    let f = tool.function_def();
+                    converted.push(chat_function_tool(f.name.clone(), f));
+                }
+                _ => {}
+            }
+        }
+        converted
     } else {
         Vec::new()
     };
@@ -484,6 +502,51 @@ Do not use JSON tool calls. Use the XML format above.";
         function_call: req.function_call.clone(),
         functions: req.functions.clone(),
     })
+}
+
+fn chat_function_tool(name: String, f: FunctionDef) -> ChatTool {
+    ChatTool::Function {
+        type_: "function".to_string(),
+        function: ChatFunction {
+            name,
+            description: f.description,
+            parameters: f.parameters,
+        },
+    }
+}
+
+/// The descriptions of the namespace tools that have function tools, for the system message.
+/// Chat Completions functions have no namespace, so the model reads each namespace's description
+/// once here, as it would beside the namespace's functions, instead of in every function.
+fn namespace_descriptions(tools: &[Tool]) -> String {
+    let sections: Vec<String> = tools
+        .iter()
+        .filter_map(|tool| match tool {
+            Tool::Namespace {
+                name,
+                description,
+                tools,
+                ..
+            } if !description.trim().is_empty()
+                && tools.iter().any(|t| t.type_() == "function") =>
+            {
+                Some(format!(
+                    "{name} (the functions named {}*):\n{}",
+                    backend_prefix(name),
+                    description.trim()
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\n---\n\nFunction namespaces:\n\n{}",
+            sections.join("\n\n")
+        )
+    }
 }
 
 /// Emit the pending `function_call` items as a single assistant `tool_calls` message.
@@ -603,9 +666,10 @@ fn resolve_tool_call(
 /// Flatten a `function_call_output.output` value into the string Chat Completions wants.
 ///
 /// Handles: plain strings, Codex's `{"output":"...","metadata":{...}}` envelope (sent as
-/// a JSON *string*), and structured JSON sent directly. JSON that is not an object with
-/// an `output` key is preserved verbatim so tool results that legitimately are JSON
-/// documents survive the round trip.
+/// a JSON *string*), a list of `input_text` content items (their texts, one per line), and
+/// structured JSON sent directly. JSON that is not an object with an `output` key is
+/// preserved verbatim so tool results that legitimately are JSON documents survive the
+/// round trip.
 fn function_output_to_string(output: &Value) -> String {
     match output {
         Value::Null => String::new(),
@@ -613,8 +677,22 @@ fn function_output_to_string(output: &Value) -> String {
             Ok(parsed) => extract_output_envelope(&parsed).unwrap_or_else(|| s.clone()),
             Err(_) => s.clone(),
         },
+        Value::Array(items) => text_content_items(items).unwrap_or_else(|| output.to_string()),
         other => extract_output_envelope(other).unwrap_or_else(|| other.to_string()),
     }
+}
+
+/// The texts of a list of content items, one per line, when every item is text (Codex sends an
+/// MCP tool's result this way).
+fn text_content_items(items: &[Value]) -> Option<String> {
+    items
+        .iter()
+        .map(|item| match item.get("type").and_then(Value::as_str) {
+            Some("input_text" | "output_text") => item.get("text").and_then(Value::as_str),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|texts| texts.join("\n"))
 }
 
 /// Pull the inner `output` field out of a Codex-style envelope, if that's what this is.
@@ -826,10 +904,15 @@ mod tests {
 
     /// Convert a raw Responses API request body and return the generated chat
     /// messages, minus the injected system prompt (which is asserted separately).
-    fn messages_for(body: Value) -> Vec<Value> {
+    fn convert(body: Value) -> ChatCompletionRequest {
         let req: ResponseRequest =
             serde_json::from_value(body).expect("request body should deserialize");
-        let chat = convert_to_chat_completions(&req, true).expect("conversion should succeed");
+        let tool_names = ToolNames::new(req.tools.as_deref().unwrap_or_default());
+        convert_to_chat_completions(&req, true, &tool_names).expect("conversion should succeed")
+    }
+
+    fn messages_for(body: Value) -> Vec<Value> {
+        let chat = convert(body);
         chat.messages
             .iter()
             .map(|m| serde_json::to_value(m).expect("message should serialize"))
@@ -1216,9 +1299,7 @@ mod tests {
     }
 
     fn all_messages_for(body: Value) -> Vec<Value> {
-        let req: ResponseRequest =
-            serde_json::from_value(body).expect("request body should deserialize");
-        let chat = convert_to_chat_completions(&req, true).expect("conversion should succeed");
+        let chat = convert(body);
         chat.messages
             .iter()
             .map(|m| serde_json::to_value(m).expect("message should serialize"))
@@ -1310,5 +1391,199 @@ mod tests {
 
         assert_eq!(roles(&messages), vec!["system", "user"]);
         assert_eq!(messages[0]["content"], "Be brief.");
+    }
+
+    // ------------------------------------------------- namespace tools
+
+    /// Codex CLI 0.177.0's second request in a session with one stdio MCP server, `calc`
+    /// (tools `add` and `echo`), as the proxy received it: the MCP tools arrive as namespace
+    /// `mcp__calc`, the model's call comes back as a `function_call` with that namespace, and its
+    /// result as text content items. The instruction texts are shortened.
+    const CODEX_MCP_REQUEST: &str =
+        include_str!("../../tests/fixtures/codex-0.177.0-mcp-request.json");
+
+    fn codex_request(turn: usize) -> Value {
+        let mut body: Value = serde_json::from_str(CODEX_MCP_REQUEST).unwrap();
+        if turn == 1 {
+            // The first request is the same without the call and its output.
+            let input = body["input"].as_array_mut().unwrap();
+            input.truncate(input.len() - 2);
+        }
+        body
+    }
+
+    fn backend_tools(chat: &ChatCompletionRequest) -> Vec<Value> {
+        chat.tools
+            .iter()
+            .flatten()
+            .map(|tool| serde_json::to_value(tool).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn codex_namespace_tools_reach_the_backend_as_prefixed_functions() {
+        let body = codex_request(1);
+        let chat = convert(body.clone());
+        let tools = backend_tools(&chat);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+
+        assert_eq!(
+            names,
+            [
+                "exec_command",
+                "write_stdin",
+                "list_mcp_resources",
+                "list_mcp_resource_templates",
+                "read_mcp_resource",
+                "message_user__request_user_input",
+                "view_image",
+                "list_agent_models",
+                "multi_agent_v1__close_agent",
+                "multi_agent_v1__resume_agent",
+                "multi_agent_v1__send_input",
+                "multi_agent_v1__spawn_agent",
+                "multi_agent_v1__wait_agent",
+                "mcp__calc__add",
+                "mcp__calc__echo",
+                "goals__create_goal",
+                "goals__get_goal",
+                "goals__update_goal",
+            ]
+        );
+
+        // A namespace's function keeps its description and parameters.
+        let calc = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "mcp__calc")
+            .unwrap();
+        let add = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "mcp__calc__add")
+            .unwrap();
+        assert_eq!(add["type"], "function");
+        assert_eq!(
+            add["function"]["description"],
+            calc["tools"][0]["description"]
+        );
+        assert_eq!(
+            add["function"]["parameters"],
+            calc["tools"][0]["parameters"]
+        );
+
+        // A plain function tool is sent as before.
+        let exec = &body["tools"][0];
+        assert_eq!(tools[0]["function"]["description"], exec["description"]);
+        assert_eq!(tools[0]["function"]["parameters"], exec["parameters"]);
+    }
+
+    #[test]
+    fn namespace_descriptions_are_in_the_system_message_once() {
+        let chat = convert(codex_request(1));
+        let system = chat.messages[0].content.as_ref().unwrap().as_str().unwrap();
+
+        assert_eq!(chat.messages[0].role, "system");
+        assert!(
+            system.contains(
+                "Function namespaces:\n\n\
+                 message_user (the functions named message_user__*):\nAsk the user questions.\n\n\
+                 multi_agent_v1 (the functions named multi_agent_v1__*):\n\
+                 Tools for spawning and managing sub-agents.\n\n\
+                 mcp__calc (the functions named mcp__calc__*):\nInteger arithmetic for tests.\n\n\
+                 goals (the functions named goals__*):\nTools in the goals namespace."
+            ),
+            "{system}"
+        );
+        assert_eq!(system.matches("Integer arithmetic for tests.").count(), 1);
+    }
+
+    #[test]
+    fn codex_namespaced_call_and_its_output_reach_the_backend_by_backend_name() {
+        let messages = messages_for(codex_request(2));
+        let n = messages.len();
+
+        assert_eq!(
+            roles(&messages[n - 2..]),
+            ["assistant", "tool"],
+            "{messages:#?}"
+        );
+        let calls = messages[n - 2]["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["id"], "call_mock_add");
+        assert_eq!(calls[0]["function"]["name"], "mcp__calc__add");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"a\": 2, \"b\": 3}");
+
+        assert_eq!(messages[n - 1]["tool_call_id"], "call_mock_add");
+        assert_eq!(messages[n - 1]["name"], "mcp__calc__add");
+        // Text content items arrive as their texts, one per line.
+        assert_eq!(
+            messages[n - 1]["content"],
+            "Wall time: 0.0007 seconds\nOutput:\n5"
+        );
+    }
+
+    #[test]
+    fn a_named_output_without_a_call_id_gets_the_backend_name() {
+        let messages = messages_for(json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call_output", "name": "notifications", "namespace": "slack",
+                 "output": "Alice mentioned you."}
+            ],
+            "tools": [{"type": "namespace", "name": "slack", "description": "Slack.",
+                       "tools": [{"type": "function", "name": "notifications", "parameters": {}}]}]
+        }));
+
+        assert_eq!(messages[1]["role"], "tool");
+        assert_eq!(messages[1]["name"], "slack__notifications");
+    }
+
+    #[test]
+    fn non_function_namespace_members_are_skipped() {
+        let chat = convert(json!({
+            "model": "m",
+            "input": "hi",
+            "tools": [
+                {"type": "namespace", "name": "code", "description": "Code mode.",
+                 "tools": [{"type": "custom", "name": "exec", "description": "Run code.",
+                            "format": {"type": "grammar", "syntax": "lark", "definition": "start: /.+/"}}]},
+                {"type": "namespace", "name": "functions", "description": "",
+                 "tools": [{"type": "function", "name": "wait", "parameters": {"type": "object"}}]}
+            ]
+        }));
+
+        let names: Vec<Value> = backend_tools(&chat)
+            .iter()
+            .map(|t| t["function"]["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("functions__wait")]);
+        // Neither a namespace without functions nor one without a description is described.
+        let system = chat.messages[0].content.as_ref().unwrap().as_str().unwrap();
+        assert!(!system.contains("Function namespaces"), "{system}");
+    }
+
+    #[test]
+    fn content_items_that_are_not_all_text_are_kept_as_json() {
+        let messages = messages_for(json!({
+            "model": "m",
+            "input": [
+                {"type": "message", "role": "user", "content": "go"},
+                {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": [
+                    {"type": "input_text", "text": "image:"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}
+                ]}
+            ],
+            "tools": python_tools()
+        }));
+
+        let content: Value =
+            serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(content[1]["type"], "input_image");
     }
 }

@@ -44,6 +44,9 @@ pub enum ResponseInputItem {
         #[serde(default)]
         id: Option<String>,
         name: String,
+        /// The namespace tool the function belongs to, if any.
+        #[serde(default)]
+        namespace: Option<String>,
         #[serde(default)]
         arguments: Option<String>,
     },
@@ -76,6 +79,9 @@ pub enum ResponseInputItem {
         /// Some clients echo the function name back on the output item.
         #[serde(default, alias = "tool")]
         name: Option<String>,
+        /// The namespace of `name`, if any.
+        #[serde(default)]
+        namespace: Option<String>,
     },
 }
 
@@ -149,6 +155,16 @@ pub enum Tool {
         type_: String,
         function: FunctionDef,
     },
+    /// Responses API namespace: {type: "namespace", name, description, tools: [function, ...]}.
+    /// The model calls its functions by their own names, and each call carries the namespace.
+    Namespace {
+        #[serde(rename = "type")]
+        type_: NamespaceType,
+        name: String,
+        #[serde(default)]
+        description: String,
+        tools: Vec<Tool>,
+    },
     /// Chat Completions format (also accepted by Responses API): {type: "function", name, description, parameters, strict}
     /// Also catches non-function tools like web_search, custom, etc.
     Flat {
@@ -167,10 +183,18 @@ pub enum Tool {
     },
 }
 
+/// The `type` of a namespace tool; it matches only `"namespace"`.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+pub enum NamespaceType {
+    #[serde(rename = "namespace")]
+    Namespace,
+}
+
 impl Tool {
     pub fn type_(&self) -> &str {
         match self {
             Tool::Nested { type_, .. } => type_,
+            Tool::Namespace { .. } => "namespace",
             Tool::Flat { type_, .. } => type_,
         }
     }
@@ -178,6 +202,13 @@ impl Tool {
     pub fn function_def(&self) -> FunctionDef {
         match self {
             Tool::Nested { function, .. } => function.clone(),
+            Tool::Namespace {
+                name, description, ..
+            } => FunctionDef {
+                name: name.clone(),
+                description: Some(description.clone()),
+                parameters: Value::Object(serde_json::Map::new()),
+            },
             Tool::Flat {
                 name,
                 description,
@@ -486,6 +517,9 @@ pub struct OutputItem {
     pub call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The namespace tool `name` belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
     // For function_call_output items

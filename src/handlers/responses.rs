@@ -28,7 +28,8 @@ use crate::models::{
 };
 use crate::services::{
     build_model_list_content, convert_to_chat_completions, extract_client_key,
-    get_available_models, mask_token, model_supports_feature, normalize_model_name, SseEventParser,
+    get_available_models, mask_token, model_supports_feature, normalize_model_name, ClientToolName,
+    SseEventParser, ToolNames,
 };
 use crate::utils::{
     dump_backend_chunk, dump_backend_request, dump_request, dump_stream_event,
@@ -109,7 +110,7 @@ async fn emit_tool_call_begin_events(
     request_id: &str,
     item_id: &str,
     call_id: &str,
-    function_name: &str,
+    tool: &ClientToolName,
     output_index: u32,
 ) {
     let begin_event = StreamEvent {
@@ -125,7 +126,7 @@ async fn emit_tool_call_begin_events(
         item: None,
         sequence_number: None,
         call_id: Some(call_id.to_string()),
-        name: Some(function_name.to_string()),
+        name: Some(tool.name.clone()),
         arguments: None,
         error: None,
     };
@@ -150,7 +151,8 @@ async fn emit_tool_call_begin_events(
             role: None,
             content: None,
             call_id: Some(call_id.to_string()),
-            name: Some(function_name.to_string()),
+            name: Some(tool.name.clone()),
+            namespace: tool.namespace.clone(),
             arguments: Some(String::new()),
             output: None,
         }),
@@ -478,8 +480,11 @@ pub async fn create_response(
         }
     }
 
+    // Backend names for the functions of namespace tools, used both ways.
+    let tool_names = ToolNames::new(req.tools.as_deref().unwrap_or_default());
+
     // Convert Responses API request to Chat Completions format
-    let chat_req = match convert_to_chat_completions(&req, supports_native_tools) {
+    let chat_req = match convert_to_chat_completions(&req, supports_native_tools, &tool_names) {
         Ok(mut cr) => {
             // Ensure the normalized model name is used in the converted request
             cr.model = backend_model.to_string();
@@ -742,6 +747,7 @@ pub async fn create_response(
                 content: Some(vec![]),
                 call_id: None,
                 name: None,
+                namespace: None,
                 arguments: None,
                 output: None,
             }),
@@ -1025,6 +1031,7 @@ pub async fn create_response(
                                                 tool_calls.insert(call_idx, call_state.clone());
 
                                                 let output_idx = (call_idx + 1) as u32;
+                                                let tool = tool_names.client_name(&xml_call.name);
                                                 emit_tool_call_begin_events(
                                                     &tx,
                                                     &mut sequencer,
@@ -1032,7 +1039,7 @@ pub async fn create_response(
                                                     &request_id,
                                                     &item_id,
                                                     &call_id,
-                                                    &xml_call.name,
+                                                    &tool,
                                                     output_idx,
                                                 )
                                                 .await;
@@ -1057,7 +1064,7 @@ pub async fn create_response(
                                                     &item_id,
                                                     &call_id,
                                                     output_idx,
-                                                    &xml_call.name,
+                                                    &tool.name,
                                                     &xml_call.arguments,
                                                 )
                                                 .await;
@@ -1076,7 +1083,7 @@ pub async fn create_response(
                                                     item: None,
                                                     sequence_number: None,
                                                     call_id: Some(call_id.clone()),
-                                                    name: Some(xml_call.name.clone()),
+                                                    name: Some(tool.name.clone()),
                                                     arguments: Some(xml_call.arguments.clone()),
                                                     error: None,
                                                 };
@@ -1108,7 +1115,8 @@ pub async fn create_response(
                                                         role: None,
                                                         content: None,
                                                         call_id: Some(call_id.clone()),
-                                                        name: Some(xml_call.name.clone()),
+                                                        name: Some(tool.name.clone()),
+                                                        namespace: tool.namespace.clone(),
                                                         arguments: Some(xml_call.arguments.clone()),
                                                         output: None,
                                                     }),
@@ -1255,7 +1263,7 @@ pub async fn create_response(
                                             &request_id,
                                             &call_state.item_id,
                                             &call_state.call_id,
-                                            function_name,
+                                            &tool_names.client_name(function_name),
                                             output_idx,
                                         )
                                         .await;
@@ -1461,6 +1469,7 @@ pub async fn create_response(
                     }]),
                     call_id: None,
                     name: None,
+                    namespace: None,
                     arguments: None,
                     output: None,
                 }),
@@ -1492,10 +1501,9 @@ pub async fn create_response(
         // Tool calls always start at index 1 (message is at index 0)
         for (idx, call_state) in sorted_calls {
             let output_idx = idx as u32 + 1;
-            let function_name = call_state
-                .name
-                .clone()
-                .unwrap_or_else(|| "function_call".to_string());
+            let tool =
+                tool_names.client_name(call_state.name.as_deref().unwrap_or("function_call"));
+            let function_name = tool.name.clone();
 
             if call_state.end_emitted {
                 continue;
@@ -1568,6 +1576,7 @@ pub async fn create_response(
                     content: None,
                     call_id: Some(call_state.call_id.clone()),
                     name: Some(function_name.clone()),
+                    namespace: tool.namespace.clone(),
                     arguments: Some(call_state.arguments.clone()),
                     output: None,
                 }),
@@ -1609,6 +1618,7 @@ pub async fn create_response(
                 }]),
                 call_id: None,
                 name: None,
+                namespace: None,
                 arguments: None,
                 output: None,
             });
@@ -1627,6 +1637,7 @@ pub async fn create_response(
             }]),
             call_id: None,
             name: None,
+            namespace: None,
             arguments: None,
             output: None,
         });
@@ -1634,17 +1645,24 @@ pub async fn create_response(
         // Reconstruct the sorted tool calls for the final response
         let mut final_tool_calls: Vec<_> = sorted_calls_clone
             .iter()
-            .map(|(_idx, call_state)| OutputItem {
-                id: call_state.item_id.clone(),
-                object: REALTIME_ITEM_OBJECT.to_string(),
-                type_: "function_call".to_string(),
-                status: "completed".to_string(),
-                role: None,
-                content: None,
-                call_id: Some(call_state.call_id.clone()),
-                name: call_state.name.clone(),
-                arguments: Some(call_state.arguments.clone()),
-                output: None,
+            .map(|(_idx, call_state)| {
+                let tool = call_state
+                    .name
+                    .as_deref()
+                    .map(|name| tool_names.client_name(name));
+                OutputItem {
+                    id: call_state.item_id.clone(),
+                    object: REALTIME_ITEM_OBJECT.to_string(),
+                    type_: "function_call".to_string(),
+                    status: "completed".to_string(),
+                    role: None,
+                    content: None,
+                    call_id: Some(call_state.call_id.clone()),
+                    name: tool.as_ref().map(|tool| tool.name.clone()),
+                    namespace: tool.and_then(|tool| tool.namespace),
+                    arguments: Some(call_state.arguments.clone()),
+                    output: None,
+                }
             })
             .collect();
 
@@ -1991,11 +2009,13 @@ fn estimate_input_size(input: &crate::models::ResponseInput) -> usize {
                     call_id,
                     id,
                     name,
+                    namespace,
                     arguments,
                 } => {
                     call_id.as_ref().map(|c| c.len()).unwrap_or(0)
                         + id.as_ref().map(|i| i.len()).unwrap_or(0)
                         + name.len()
+                        + namespace.as_ref().map(|n| n.len()).unwrap_or(0)
                         + arguments.as_ref().map(|a| a.len()).unwrap_or(0)
                 }
                 ResponseInputItem::FunctionCallOutput {
@@ -2003,10 +2023,12 @@ fn estimate_input_size(input: &crate::models::ResponseInput) -> usize {
                     id,
                     output,
                     name,
+                    namespace,
                 } => {
                     call_id.as_ref().map(|c| c.len()).unwrap_or(0)
                         + id.as_ref().map(|i| i.len()).unwrap_or(0)
                         + name.as_ref().map(|n| n.len()).unwrap_or(0)
+                        + namespace.as_ref().map(|n| n.len()).unwrap_or(0)
                         + match output {
                             Value::String(s) => s.len(),
                             Value::Null => 0,
@@ -2109,6 +2131,22 @@ mod tests {
         c
     }
 
+    /// A chunk with one tool-call delta.
+    fn tool_call_chunk(id: &str, name: &str, args: &str) -> Value {
+        chunk(
+            json!([{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
+                "function": {"name": name, "arguments": args}}]}}]),
+            None,
+        )
+    }
+
+    fn finish_chunk(reason: &str) -> Value {
+        chunk(
+            json!([{"index": 0, "delta": {}, "finish_reason": reason}]),
+            None,
+        )
+    }
+
     /// The backend's answer by model: "ok-model" streams "hello" with usage only in a final
     /// chunk with empty choices (OpenAI semantics); the others fail as named.
     async fn backend(Json(payload): Json<Value>, captured: Captured) -> axum::response::Response {
@@ -2148,17 +2186,28 @@ mod tests {
                 } else if model == "split-tool-call" {
                     // As Kimi-K2.7-Code streams a call: the argument delta repeats
                     // "id": "" and "name": "".
-                    let call = |id: &str, name: &str, args: &str| {
-                        json!([{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": id, "type": "function",
-                            "function": {"name": name, "arguments": args}}]}}])
-                    };
                     sse_body(&[
-                        chunk(call("call_abc", "exec_command", ""), None),
-                        chunk(call("", "", "{\"cmd\": \"ls\"}"), None),
+                        tool_call_chunk("call_abc", "exec_command", ""),
+                        tool_call_chunk("", "", "{\"cmd\": \"ls\"}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "namespace-call" {
+                    // A call to the calc MCP server's `add`, by the name the proxy gave it.
+                    sse_body(&[
+                        tool_call_chunk("call_ns", "mcp__calc__add", ""),
+                        tool_call_chunk("", "", "{\"a\": 2, "),
+                        tool_call_chunk("", "", "\"b\": 3}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "namespace-xml-call" {
+                    // The same, by a model that writes its calls as XML text.
+                    sse_body(&[
                         chunk(
-                            json!([{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]),
+                            json!([{"index": 0, "delta": {"role": "assistant", "content":
+                                "<function=mcp__calc__echo>\n<parameter=text>hi</parameter>\n</function>"}}]),
                             None,
                         ),
+                        finish_chunk("stop"),
                     ])
                 } else {
                     sse_body(&[
@@ -2479,5 +2528,127 @@ mod tests {
         let system = messages[0]["content"].as_str().unwrap();
         assert!(system.starts_with("You are a coding agent."));
         assert!(system.ends_with("Sandbox: workspace-write."));
+    }
+
+    /// Codex CLI 0.177.0's first request in a session with the stdio MCP server `calc`, whose
+    /// tools arrive as namespace `mcp__calc` (the recording holds the second request; the first
+    /// is the same without its last two input items).
+    fn codex_mcp_request(model: &str, stream: bool) -> Value {
+        let mut body: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/codex-0.177.0-mcp-request.json"
+        ))
+        .unwrap();
+        let input = body["input"].as_array_mut().unwrap();
+        input.truncate(input.len() - 2);
+        body["model"] = json!(model);
+        body["stream"] = json!(stream);
+        body
+    }
+
+    fn events(body: &str) -> Vec<Value> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect()
+    }
+
+    fn function_calls(response: &Value) -> Vec<Value> {
+        response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_namespaced_call_reaches_the_client_with_its_namespace() {
+        let (app, captured) = test_app(false).await;
+        let (status, _, body) = call(&app, codex_mcp_request("namespace-call", false)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let calls = function_calls(&serde_json::from_str(&body).unwrap());
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["namespace"], "mcp__calc");
+        assert_eq!(calls[0]["name"], "add");
+        assert_eq!(calls[0]["call_id"], "call_ns");
+        assert_eq!(calls[0]["arguments"], "{\"a\": 2, \"b\": 3}");
+
+        let sent = captured.read().await;
+        let offered: Vec<_> = sent[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert!(offered.contains(&"mcp__calc__add"), "{offered:?}");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_namespaced_call_carries_its_namespace_in_every_item() {
+        let (app, _) = test_app(false).await;
+        let (status, _, body) = call(&app, codex_mcp_request("namespace-call", true)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let events = events(&body);
+        let call_items: Vec<&Value> = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e["type"].as_str(),
+                    Some("response.output_item.added" | "response.output_item.done")
+                ) && e["item"]["type"] == "function_call"
+            })
+            .collect();
+        assert_eq!(call_items.len(), 2, "{body}");
+        for event in &call_items {
+            assert_eq!(event["item"]["namespace"], "mcp__calc", "{event}");
+            assert_eq!(event["item"]["name"], "add", "{event}");
+            assert_eq!(event["item"]["call_id"], "call_ns", "{event}");
+        }
+        assert_eq!(call_items[1]["item"]["arguments"], "{\"a\": 2, \"b\": 3}");
+
+        let args_done = events
+            .iter()
+            .find(|e| e["type"] == "response.function_call_arguments.done")
+            .unwrap();
+        assert_eq!(args_done["name"], "add");
+
+        let completed = final_event(&body);
+        assert_eq!(completed["type"], "response.completed");
+        let calls = function_calls(&completed["response"]);
+        assert_eq!(calls[0]["namespace"], "mcp__calc");
+        assert_eq!(calls[0]["name"], "add");
+    }
+
+    #[tokio::test]
+    async fn a_call_to_a_plain_function_has_no_namespace() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(&app, codex_mcp_request("split-tool-call", true)).await;
+
+        let done = events(&body)
+            .into_iter()
+            .find(|e| {
+                e["type"] == "response.output_item.done" && e["item"]["type"] == "function_call"
+            })
+            .unwrap();
+        assert_eq!(done["item"]["name"], "exec_command");
+        assert!(done["item"].get("namespace").is_none(), "{done}");
+        let calls = function_calls(&final_event(&body)["response"]);
+        assert!(calls[0].get("namespace").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_namespaced_call_written_as_xml_gets_its_namespace() {
+        let (app, _) = test_app(false).await;
+        let (status, _, body) = call(&app, codex_mcp_request("namespace-xml-call", false)).await;
+
+        assert_eq!(status, StatusCode::OK);
+        let calls = function_calls(&serde_json::from_str(&body).unwrap());
+        assert_eq!(calls.len(), 1, "{body}");
+        assert_eq!(calls[0]["namespace"], "mcp__calc");
+        assert_eq!(calls[0]["name"], "echo");
+        assert_eq!(calls[0]["arguments"], "{\"text\":\"hi\"}");
     }
 }
