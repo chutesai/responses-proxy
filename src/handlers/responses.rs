@@ -168,6 +168,48 @@ async fn emit_tool_call_begin_events(
     dispatch_event(tx, sequencer, response_id, request_id, legacy_event).await;
 }
 
+/// Announce a streamed tool call (output_tool_call.begin and output_item.added) under its
+/// client name, then send the arguments that arrived before.
+async fn announce_tool_call(
+    tx: &tokio::sync::mpsc::Sender<String>,
+    sequencer: &mut EventSequencer,
+    response_id: &str,
+    request_id: &str,
+    call_state: &mut ToolCallState,
+    output_index: u32,
+    tool_names: &ToolNames,
+) {
+    call_state.item_added = true;
+    let backend_name = call_state.name.as_deref().unwrap_or("function_call");
+    log::info!("🔧 Tool call started: {backend_name} (output index {output_index})");
+    emit_tool_call_begin_events(
+        tx,
+        sequencer,
+        response_id,
+        request_id,
+        &call_state.item_id,
+        &call_state.call_id,
+        &tool_names.client_name(backend_name),
+        output_index,
+    )
+    .await;
+    if !call_state.pending_args.is_empty() {
+        emit_tool_call_delta_events(
+            tx,
+            sequencer,
+            response_id,
+            request_id,
+            &call_state.item_id,
+            &call_state.call_id,
+            output_index,
+            &call_state.pending_args,
+        )
+        .await;
+        let pending = std::mem::take(&mut call_state.pending_args);
+        call_state.arguments.push_str(&pending);
+    }
+}
+
 async fn emit_tool_call_delta_events(
     tx: &tokio::sync::mpsc::Sender<String>,
     sequencer: &mut EventSequencer,
@@ -504,7 +546,7 @@ async fn respond(
     }
 
     // Backend names for the functions of namespace tools, used both ways.
-    let tool_names = ToolNames::new(req.tools.as_deref().unwrap_or_default());
+    let tool_names = ToolNames::for_request(&req);
 
     // Convert Responses API request to Chat Completions format
     let chat_req = match convert_to_chat_completions(&req, supports_native_tools, &tool_names) {
@@ -1287,8 +1329,10 @@ async fn respond(
                                 }
                             });
 
-                            // Update ID if provided
-                            if let Some(id) = delta_id {
+                            // The id may arrive with any delta before the call is announced.
+                            // After that it stays, so the call keeps the identity that its
+                            // output_item.added gave it.
+                            if let Some(id) = delta_id.filter(|_| !call_state.item_added) {
                                 call_state.call_id = id.to_owned();
                                 call_state.item_id = id.to_owned();
                             }
@@ -1300,60 +1344,20 @@ async fn respond(
 
                             // Handle function call delta
                             if let Some(ref func) = tc.function {
-                                // Update name if provided
-                                if let Some(name) = func.name.as_ref().filter(|n| !n.is_empty()) {
-                                    call_state.name = Some(name.clone());
-
-                                    // Send output_item.added when we first get the function name
-                                    if !call_state.item_added {
-                                        call_state.item_added = true;
-
-                                        let output_idx = tc.index as u32 + 1; // +1 because message is at index 0
-
-                                        let function_name =
-                                            call_state.name.as_deref().unwrap_or("function_call");
-                                        log::info!(
-                                            "🔧 Tool call started: {} (index {})",
-                                            function_name,
-                                            tc.index
-                                        );
-
-                                        emit_tool_call_begin_events(
-                                            &tx,
-                                            &mut sequencer,
-                                            &response_id,
-                                            &request_id,
-                                            &call_state.item_id,
-                                            &call_state.call_id,
-                                            &tool_names.client_name(function_name),
-                                            output_idx,
-                                        )
-                                        .await;
-
-                                        // If we buffered arguments before the name arrived, replay them now
-                                        if !call_state.pending_args.is_empty() {
-                                            log::info!(
-                                                "🔧 Replaying {} buffered argument bytes for {}",
-                                                call_state.pending_args.len(),
-                                                function_name
-                                            );
-
-                                            emit_tool_call_delta_events(
-                                                &tx,
-                                                &mut sequencer,
-                                                &response_id,
-                                                &request_id,
-                                                &call_state.item_id,
-                                                &call_state.call_id,
-                                                output_idx,
-                                                &call_state.pending_args,
-                                            )
-                                            .await;
-
-                                            // Move pending to arguments
-                                            call_state.arguments.push_str(&call_state.pending_args);
-                                            call_state.pending_args.clear();
+                                // A backend may split the name over deltas, or repeat it whole
+                                // in each one.
+                                if let Some(name) = func.name.as_deref().filter(|n| !n.is_empty()) {
+                                    match &mut call_state.name {
+                                        None => call_state.name = Some(name.to_string()),
+                                        Some(current) if current == name => {}
+                                        Some(current) if !call_state.item_added => {
+                                            current.push_str(name)
                                         }
+                                        Some(current) => log::warn!(
+                                            "⚠️ Ignoring name delta {:?} after tool call {:?} started",
+                                            name,
+                                            current
+                                        ),
                                     }
                                 }
 
@@ -1377,14 +1381,32 @@ async fn respond(
                                         )
                                         .await;
                                     } else {
-                                        // Name not yet received, buffer the arguments
+                                        // Not announced yet: buffer the arguments
                                         call_state.pending_args.push_str(args);
                                         log::debug!(
-                                            "🔍 Buffering {} argument bytes for tool index {} (name not yet received)",
+                                            "🔍 Buffering {} argument bytes for tool index {}",
                                             args.len(),
                                             tc.index
                                         );
                                     }
+                                }
+
+                                // Announce the call when its arguments start, by which time
+                                // its name is complete.
+                                if !call_state.item_added
+                                    && call_state.name.is_some()
+                                    && !call_state.pending_args.is_empty()
+                                {
+                                    announce_tool_call(
+                                        &tx,
+                                        &mut sequencer,
+                                        &response_id,
+                                        &request_id,
+                                        call_state,
+                                        tc.index as u32 + 1, // +1 because message is at index 0
+                                        &tool_names,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -1583,6 +1605,25 @@ async fn respond(
         let mut sorted_calls: Vec<_> = tool_calls.into_iter().collect();
         sorted_calls.sort_by_key(|(idx, _)| *idx);
 
+        // A call of a completed response that no argument delta announced (it has none) is
+        // announced now, before it is finished.
+        if final_status == "completed" {
+            for (idx, call_state) in sorted_calls.iter_mut() {
+                if !call_state.item_added {
+                    announce_tool_call(
+                        &tx,
+                        &mut sequencer,
+                        &response_id,
+                        &request_id,
+                        call_state,
+                        *idx as u32 + 1,
+                        &tool_names,
+                    )
+                    .await;
+                }
+            }
+        }
+
         // Clone tool calls for later use in final response
         let sorted_calls_clone = sorted_calls.clone();
 
@@ -1760,7 +1801,8 @@ async fn respond(
                     call_id: Some(call_state.call_id.clone()),
                     name: tool.as_ref().map(|tool| tool.name.clone()),
                     namespace: tool.and_then(|tool| tool.namespace),
-                    arguments: Some(call_state.arguments.clone()),
+                    // A call that was never announced still holds its arguments as pending.
+                    arguments: Some(call_state.arguments.clone() + &call_state.pending_args),
                     output: None,
                 }
             })
@@ -2400,6 +2442,33 @@ mod tests {
                         tool_call_chunk("call_ns", "mcp__calc__add", ""),
                         tool_call_chunk("", "", "{\"a\": 2, "),
                         tool_call_chunk("", "", "\"b\": 3}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "split-name" {
+                    // The name of the call split over two deltas.
+                    sse_body(&[
+                        tool_call_chunk("call_ns", "mcp__calc__", ""),
+                        tool_call_chunk("", "add", "{\"a\": 2, \"b\": 3}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "late-id" {
+                    // The id arrives after the name.
+                    sse_body(&[
+                        tool_call_chunk("", "mcp__calc__add", ""),
+                        tool_call_chunk("call_real", "", "{\"a\": 2, \"b\": 3}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "repeated-name" {
+                    // A backend that repeats the whole name in every delta.
+                    sse_body(&[
+                        tool_call_chunk("call_rep", "mcp__calc__add", "{\"a\": 2, "),
+                        tool_call_chunk("", "mcp__calc__add", "\"b\": 3}"),
+                        finish_chunk("tool_calls"),
+                    ])
+                } else if model == "name-only-call" {
+                    // A call with no argument deltas.
+                    sse_body(&[
+                        tool_call_chunk("call_list", "mcp__calc__add", ""),
                         finish_chunk("tool_calls"),
                     ])
                 } else if model == "namespace-xml-call" {
@@ -3297,5 +3366,39 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(app.circuit_breaker.read().await.is_open);
+    }
+
+    #[tokio::test]
+    async fn a_call_streamed_in_pieces_is_announced_and_finished_as_one_call() {
+        let (app, _) = test_app(false).await;
+        for (model, call_id, arguments) in [
+            ("split-name", "call_ns", "{\"a\": 2, \"b\": 3}"),
+            ("late-id", "call_real", "{\"a\": 2, \"b\": 3}"),
+            ("repeated-name", "call_rep", "{\"a\": 2, \"b\": 3}"),
+            ("name-only-call", "call_list", ""),
+        ] {
+            let (_, _, body) = call(&app, codex_mcp_request(model, true)).await;
+            let items: Vec<Value> = events(&body)
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e["type"].as_str(),
+                        Some("response.output_item.added" | "response.output_item.done")
+                    ) && e["item"]["type"] == "function_call"
+                })
+                .collect();
+            assert_eq!(items.len(), 2, "{model}: {body}");
+            for event in &items {
+                assert_eq!(event["item"]["namespace"], "mcp__calc", "{model}: {event}");
+                assert_eq!(event["item"]["name"], "add", "{model}: {event}");
+                assert_eq!(event["item"]["call_id"], call_id, "{model}: {event}");
+                assert_eq!(event["item"]["id"], items[0]["item"]["id"], "{model}");
+            }
+            assert_eq!(items[1]["item"]["arguments"], arguments, "{model}");
+            let calls = function_calls(&final_event(&body)["response"]);
+            assert_eq!(calls[0]["name"], "add", "{model}");
+            assert_eq!(calls[0]["call_id"], call_id, "{model}");
+            assert_eq!(calls[0]["arguments"], arguments, "{model}");
+        }
     }
 }

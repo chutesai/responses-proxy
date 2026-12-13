@@ -422,6 +422,7 @@ Do not use JSON tool calls. Use the XML format above.";
         }
 
         let mut converted = Vec::new();
+        let mut namespaced_sent = std::collections::HashSet::new();
         for tool in tools_vec {
             match tool {
                 Tool::Namespace {
@@ -432,7 +433,10 @@ Do not use JSON tool calls. Use the XML format above.";
                     for member in members.iter().filter(|m| m.type_() == "function") {
                         let f = member.function_def();
                         let name = tool_names.backend_name(Some(namespace), &f.name);
-                        converted.push(chat_function_tool(name, f));
+                        // A function listed twice in a namespace is sent once.
+                        if namespaced_sent.insert(name.clone()) {
+                            converted.push(chat_function_tool(name, f));
+                        }
                     }
                 }
                 _ if tool.type_() == "function" => {
@@ -454,12 +458,22 @@ Do not use JSON tool calls. Use the XML format above.";
 
     let tools = if tools.is_empty() { None } else { Some(tools) };
 
-    // Convert tool_choice to Value for backend
+    // Convert tool_choice to Value for backend; a forced function gets its backend name, in
+    // the Chat Completions form.
     let tool_choice = req.tool_choice.as_ref().map(|tc| {
         use crate::models::ToolChoice;
         match tc {
             ToolChoice::String(s) => json!(s),
-            ToolChoice::Specific(spec) => json!(spec),
+            ToolChoice::Specific(spec) => json!({
+                "type": spec.type_,
+                "function": {"name": tool_names.choice_name(None, &spec.function.name)},
+            }),
+            ToolChoice::Function(choice) => json!({
+                "type": "function",
+                "function": {
+                    "name": tool_names.choice_name(choice.namespace.as_deref(), &choice.name),
+                },
+            }),
         }
     });
 
@@ -685,6 +699,9 @@ fn function_output_to_string(output: &Value) -> String {
 /// The texts of a list of content items, one per line, when every item is text (Codex sends an
 /// MCP tool's result this way).
 fn text_content_items(items: &[Value]) -> Option<String> {
+    if items.is_empty() {
+        return None;
+    }
     items
         .iter()
         .map(|item| match item.get("type").and_then(Value::as_str) {
@@ -917,7 +934,7 @@ mod tests {
     fn convert(body: Value) -> ChatCompletionRequest {
         let req: ResponseRequest =
             serde_json::from_value(body).expect("request body should deserialize");
-        let tool_names = ToolNames::new(req.tools.as_deref().unwrap_or_default());
+        let tool_names = ToolNames::for_request(&req);
         convert_to_chat_completions(&req, true, &tool_names).expect("conversion should succeed")
     }
 
@@ -1595,5 +1612,116 @@ mod tests {
         let content: Value =
             serde_json::from_str(messages[2]["content"].as_str().unwrap()).unwrap();
         assert_eq!(content[1]["type"], "input_image");
+    }
+
+    fn calc_namespace() -> Value {
+        json!({"type": "namespace", "name": "mcp__calc", "description": "Integer arithmetic.",
+               "tools": [{"type": "function", "name": "add", "parameters": {"type": "object"}},
+                         {"type": "function", "name": "echo", "parameters": {"type": "object"}}]})
+    }
+
+    #[test]
+    fn a_forced_tool_choice_names_the_backend_function() {
+        for tool_choice in [
+            json!({"type": "function", "name": "add"}),
+            json!({"type": "function", "namespace": "mcp__calc", "name": "add"}),
+            json!({"type": "function", "function": {"name": "add"}}),
+            json!({"type": "function", "function": {"name": "mcp__calc__add"}}),
+        ] {
+            let chat = convert(json!({
+                "model": "m", "input": "hi",
+                "tools": [{"type": "function", "name": "exec_command", "parameters": {}},
+                          calc_namespace()],
+                "tool_choice": tool_choice,
+            }));
+            assert_eq!(
+                chat.tool_choice,
+                Some(json!({"type": "function", "function": {"name": "mcp__calc__add"}})),
+                "{tool_choice}"
+            );
+        }
+        let chat = convert(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "exec_command", "parameters": {}}],
+            "tool_choice": {"type": "function", "name": "exec_command"},
+        }));
+        assert_eq!(
+            chat.tool_choice,
+            Some(json!({"type": "function", "function": {"name": "exec_command"}}))
+        );
+    }
+
+    #[test]
+    fn null_strict_and_description_do_not_drop_a_namespace() {
+        let chat = convert(json!({
+            "model": "m", "input": "hi",
+            "tools": [
+                {"type": "namespace", "name": "mcp__calc", "description": null,
+                 "tools": [{"type": "function", "name": "add", "strict": null,
+                            "parameters": {"type": "object"}},
+                           {"type": "function", "name": "echo", "parameters": {"type": "object"}}]},
+                {"type": "function", "name": "exec_command", "strict": null, "parameters": {}}
+            ]
+        }));
+        let names: Vec<Value> = backend_tools(&chat)
+            .iter()
+            .map(|t| t["function"]["name"].clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                json!("mcp__calc__add"),
+                json!("mcp__calc__echo"),
+                json!("exec_command")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_that_does_not_parse_does_not_drop_its_siblings() {
+        let chat = convert(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "namespace", "name": "mcp__calc", "description": "",
+                       "tools": [{"type": "function", "name": "add", "strict": "yes"},
+                                 {"type": "function", "name": "echo", "parameters": {}}]}]
+        }));
+        let names: Vec<Value> = backend_tools(&chat)
+            .iter()
+            .map(|t| t["function"]["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("mcp__calc__echo")]);
+    }
+
+    #[test]
+    fn a_function_listed_twice_in_a_namespace_is_sent_once() {
+        let chat = convert(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "namespace", "name": "ns", "description": "",
+                       "tools": [{"type": "function", "name": "run", "parameters": {}},
+                                 {"type": "function", "name": "run", "parameters": {}}]}]
+        }));
+        assert_eq!(backend_tools(&chat).len(), 1);
+    }
+
+    #[test]
+    fn a_call_to_a_namespace_no_longer_offered_keeps_apart_from_offered_names() {
+        let messages = messages_for(json!({
+            "model": "m",
+            "tools": [{"type": "function", "name": "crm__search", "parameters": {}}],
+            "input": [
+                {"type": "message", "role": "user", "content": "find it"},
+                {"type": "function_call", "call_id": "c1", "namespace": "crm", "name": "search",
+                 "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "c1", "output": "found"}
+            ]
+        }));
+        let call = &messages[1]["tool_calls"][0]["function"]["name"];
+        assert_ne!(call, "crm__search");
+        assert_eq!(&messages[2]["name"], call);
+    }
+
+    #[test]
+    fn an_empty_output_list_is_kept_as_json() {
+        assert_eq!(function_output_to_string(&json!([])), "[]");
     }
 }
