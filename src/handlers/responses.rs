@@ -128,6 +128,7 @@ async fn emit_tool_call_begin_events(
         name: Some(function_name.to_string()),
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, begin_event).await;
@@ -159,6 +160,7 @@ async fn emit_tool_call_begin_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, legacy_event).await;
@@ -192,6 +194,7 @@ async fn emit_tool_call_delta_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, modern_event).await;
@@ -212,6 +215,7 @@ async fn emit_tool_call_delta_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, legacy_event).await;
@@ -244,9 +248,15 @@ async fn emit_tool_call_end_event(
         name: Some(function_name.to_string()),
         arguments: Some(arguments.to_string()),
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, end_event).await;
+}
+
+/// An `output_text` content part, as `response.content_part.added` and `.done` carry it.
+fn output_text_part(text: &str) -> Value {
+    serde_json::json!({"type": "output_text", "text": text, "annotations": []})
 }
 
 /// Record a circuit breaker failure asynchronously
@@ -738,6 +748,12 @@ async fn respond(
             name: None,
             arguments: None,
             error: None,
+            part: None,
+        };
+        let in_progress_event = StreamEvent {
+            type_: "response.in_progress".to_string(),
+            response: created_event.response.clone(),
+            ..StreamEvent::default()
         };
         dispatch_event(
             &tx,
@@ -745,6 +761,14 @@ async fn respond(
             &response_id,
             &request_id,
             created_event,
+        )
+        .await;
+        dispatch_event(
+            &tx,
+            &mut sequencer,
+            &response_id,
+            &request_id,
+            in_progress_event,
         )
         .await;
 
@@ -776,6 +800,7 @@ async fn respond(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
         dispatch_event(
             &tx,
@@ -789,6 +814,7 @@ async fn respond(
         // Send content_part.added event
         let content_added_event = StreamEvent {
             type_: "response.content_part.added".to_string(),
+            part: Some(output_text_part("")),
             response: None,
             item_id: Some(message_id.clone()),
             output_index: Some(0),
@@ -938,6 +964,7 @@ async fn respond(
                             name: None,
                             arguments: None,
                             error: None,
+                            part: None,
                         };
 
                         dispatch_event(&tx, &mut sequencer, &response_id, &request_id, delta_event)
@@ -979,6 +1006,7 @@ async fn respond(
                                 name: None,
                                 arguments: None,
                                 error: None,
+                                part: None,
                             };
 
                             dispatch_event(
@@ -1110,6 +1138,7 @@ async fn respond(
                                                     name: Some(xml_call.name.clone()),
                                                     arguments: Some(xml_call.arguments.clone()),
                                                     error: None,
+                                                    part: None,
                                                 };
 
                                                 dispatch_event(
@@ -1148,6 +1177,7 @@ async fn respond(
                                                     name: None,
                                                     arguments: None,
                                                     error: None,
+                                                    part: None,
                                                 };
 
                                                 dispatch_event(
@@ -1207,6 +1237,7 @@ async fn respond(
                                         name: None,
                                         arguments: None,
                                         error: None,
+                                        part: None,
                                     };
 
                                     dispatch_event(
@@ -1416,6 +1447,7 @@ async fn respond(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1451,6 +1483,7 @@ async fn respond(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1465,6 +1498,7 @@ async fn respond(
             // Send content_part.done event
             let content_done_event = StreamEvent {
                 type_: "response.content_part.done".to_string(),
+                part: Some(output_text_part(&accumulated_text)),
                 response: None,
                 event_id: None,
                 response_id: None,
@@ -1523,6 +1557,7 @@ async fn respond(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1589,6 +1624,7 @@ async fn respond(
                 name: Some(function_name.clone()),
                 arguments: Some(call_state.arguments.clone()),
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1634,6 +1670,7 @@ async fn respond(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1800,6 +1837,7 @@ async fn respond(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
 
         dispatch_event(
@@ -1827,6 +1865,7 @@ async fn respond(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
 
         // response.failed and response.incomplete are the last event of their streams.
@@ -3039,6 +3078,54 @@ mod tests {
             assert_eq!(error["error"]["code"], code);
             assert_eq!(error["error"]["message"], code);
         }
+    }
+
+    #[tokio::test]
+    async fn the_stream_starts_with_response_created_and_response_in_progress() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+        let events = events(&body);
+        assert_eq!(events[0]["type"], "response.created");
+        assert_eq!(events[1]["type"], "response.in_progress");
+        assert_eq!(events[1]["response"]["status"], "in_progress");
+        assert_eq!(events[1]["response"]["id"], events[0]["response"]["id"]);
+        let sequence: Vec<u64> = events
+            .iter()
+            .map(|e| e["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert!(
+            sequence.windows(2).all(|w| w[1] == w[0] + 1),
+            "{sequence:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_part_events_carry_their_part() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+        let part = |type_: &str| {
+            events(&body)
+                .into_iter()
+                .find(|e| e["type"] == type_)
+                .unwrap_or_else(|| panic!("{type_}"))["part"]
+                .clone()
+        };
+        assert_eq!(
+            part("response.content_part.added"),
+            json!({"type": "output_text", "text": "", "annotations": []})
+        );
+        assert_eq!(
+            part("response.content_part.done"),
+            json!({"type": "output_text", "text": "hello", "annotations": []})
+        );
     }
 
     #[tokio::test]

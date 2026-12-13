@@ -369,6 +369,7 @@ incomplete_details: Some(IncompleteDetails {
 | Event Type | Status |
 |------------|--------|
 | `response.created` | ✅ |
+| `response.in_progress` | ✅ |
 | `response.output_item.added` | ✅ |
 | `response.content_part.added` | ✅ |
 | `response.output_text.delta` | ✅ |
@@ -380,6 +381,7 @@ incomplete_details: Some(IncompleteDetails {
 | `response.reasoning_text.delta` | ✅ |
 | `response.reasoning_text.done` | ✅ |
 | `response.completed` | ✅ |
+| `response.incomplete` | ✅ |
 | `response.failed` | ✅ |
 
 All events now properly include the `error` field (even when `None`).
@@ -404,7 +406,7 @@ The following features from the full Responses API spec are **intentionally not 
 - ❌ MCP (Model Context Protocol): `response.mcp_call.*`
 - ❌ Custom Tools: `response.custom_tool_call.*`
 - ❌ Reasoning Summary: `response.reasoning_summary.*`
-- ❌ Other: `response.queued`, `response.in_progress`, `response.error` (during stream)
+- ❌ Other: `response.queued`, `response.error` (during stream)
 
 **Request Parameters:**
 - ❌ `background` - async processing
@@ -578,7 +580,20 @@ When a non-function tool is used:
 
 ### Backend Error
 
-When backend returns error:
+A request the backend rejects gets the backend's HTTP status and an OpenAI error body, with or without `stream: true`:
+
+```json
+{
+  "error": {
+    "message": "...",
+    "type": "invalid_request_error",
+    "param": null,
+    "code": "context_length_exceeded"
+  }
+}
+```
+
+A failure after the stream started ends the stream with `response.failed`, its last event:
 
 ```json
 {
@@ -586,7 +601,7 @@ When backend returns error:
   "response": {
     "status": "failed",
     "error": {
-      "code": "backend_error",
+      "code": "server_error",
       "message": "..."
     }
   }
