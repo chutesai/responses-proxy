@@ -129,6 +129,7 @@ async fn emit_tool_call_begin_events(
         name: Some(tool.name.clone()),
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, begin_event).await;
@@ -161,6 +162,7 @@ async fn emit_tool_call_begin_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, legacy_event).await;
@@ -194,6 +196,7 @@ async fn emit_tool_call_delta_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, modern_event).await;
@@ -214,6 +217,7 @@ async fn emit_tool_call_delta_events(
         name: None,
         arguments: None,
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, legacy_event).await;
@@ -246,9 +250,15 @@ async fn emit_tool_call_end_event(
         name: Some(function_name.to_string()),
         arguments: Some(arguments.to_string()),
         error: None,
+        part: None,
     };
 
     dispatch_event(tx, sequencer, response_id, request_id, end_event).await;
+}
+
+/// An `output_text` content part, as `response.content_part.added` and `.done` carry it.
+fn output_text_part(text: &str) -> Value {
+    serde_json::json!({"type": "output_text", "text": text, "annotations": []})
 }
 
 /// Record a circuit breaker failure asynchronously
@@ -312,7 +322,20 @@ fn warn_unsupported_features(req: &ResponseRequest) {
     }
 }
 
+/// `POST /v1/responses`. The proxy's own errors (invalid requests, an unreachable backend) are
+/// OpenAI error bodies too, whose `code` names the error.
 pub async fn create_response(
+    state: State<App>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    match respond(state, headers, body).await {
+        Ok(response) => response,
+        Err((status, code)) => openai_error_response(status, &BackendError::named(code)),
+    }
+}
+
+async fn respond(
     State(app): State<App>,
     headers: HeaderMap,
     body: String,
@@ -588,7 +611,11 @@ pub async fn create_response(
     let res = backend_req.json(&chat_req).send().await.map_err(|e| {
         log::error!("❌ Backend connection failed: {}", e);
         record_circuit_breaker_failure(app.circuit_breaker.clone());
-        (StatusCode::BAD_GATEWAY, "backend_unavailable")
+        if e.is_timeout() {
+            (StatusCode::GATEWAY_TIMEOUT, "backend_timeout")
+        } else {
+            (StatusCode::BAD_GATEWAY, "backend_unavailable")
+        }
     })?;
 
     let status = res.status();
@@ -602,6 +629,7 @@ pub async fn create_response(
             record_circuit_breaker_failure(app.circuit_breaker.clone());
         }
 
+        let retry_after = res.headers().get(reqwest::header::RETRY_AFTER).cloned();
         let error_body = read_bounded_error(res).await;
 
         log::error!(
@@ -612,16 +640,22 @@ pub async fn create_response(
             error_body.len()
         );
 
-        // The backend's status and message, as JSON, for streaming requests too: the Responses
+        // The backend's status and error, as JSON, for streaming requests too: the Responses
         // API answers a request it rejects with an HTTP error before any stream starts.
-        let mut message = backend_error_message(&error_body);
+        let mut error = BackendError::from_body(&error_body);
         if status == StatusCode::NOT_FOUND {
             let models = get_available_models(&app).await;
             if !models.is_empty() {
-                message = build_model_list_content(&backend_model_for_error, &models);
+                error.message = build_model_list_content(&backend_model_for_error, &models);
             }
         }
-        return Ok(openai_error_response(status, &message));
+        let mut response = openai_error_response(status, &error);
+        if let Some(retry_after) = retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, retry_after);
+        }
+        return Ok(response);
     }
 
     log::info!("✅ Backend responded successfully ({})", status);
@@ -719,6 +753,12 @@ pub async fn create_response(
             name: None,
             arguments: None,
             error: None,
+            part: None,
+        };
+        let in_progress_event = StreamEvent {
+            type_: "response.in_progress".to_string(),
+            response: created_event.response.clone(),
+            ..StreamEvent::default()
         };
         dispatch_event(
             &tx,
@@ -726,6 +766,14 @@ pub async fn create_response(
             &response_id,
             &request_id,
             created_event,
+        )
+        .await;
+        dispatch_event(
+            &tx,
+            &mut sequencer,
+            &response_id,
+            &request_id,
+            in_progress_event,
         )
         .await;
 
@@ -758,6 +806,7 @@ pub async fn create_response(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
         dispatch_event(
             &tx,
@@ -771,6 +820,7 @@ pub async fn create_response(
         // Send content_part.added event
         let content_added_event = StreamEvent {
             type_: "response.content_part.added".to_string(),
+            part: Some(output_text_part("")),
             response: None,
             item_id: Some(message_id.clone()),
             output_index: Some(0),
@@ -803,8 +853,12 @@ pub async fn create_response(
         let mut reasoning_item_id: Option<String> = None;
         let mut done = false;
         let mut final_status = "completed";
+        // Whether the backend sent a finish reason.
+        let mut finish_seen = false;
+        // Why the response is incomplete, when the backend's finish reason makes it so.
+        let mut incomplete_reason: Option<&'static str> = None;
         // Why the backend failed after the stream started, sent as response.failed.
-        let mut stream_error: Option<String> = None;
+        let mut stream_error: Option<BackendError> = None;
         let mut total_input_tokens = 0u32;
         let mut total_output_tokens = 0u32;
         let mut backend_chunk_num = 0u32;
@@ -824,7 +878,8 @@ pub async fn create_response(
                 Err(e) => {
                     log::error!("❌ Error reading chunk from stream: {}", e);
                     final_status = "failed";
-                    stream_error = Some("The backend stream was interrupted.".to_string());
+                    stream_error =
+                        Some(BackendError::message("The backend stream was interrupted."));
                     break;
                 }
             };
@@ -859,7 +914,7 @@ pub async fn create_response(
                 if let Some(error) = &chunk.error {
                     log::error!("❌ Backend returned error in chunk: {:?}", error);
                     final_status = "failed";
-                    stream_error = Some(stream_error_message(error));
+                    stream_error = Some(BackendError::from_stream(error));
                     done = true;
                     break;
                 }
@@ -883,7 +938,9 @@ pub async fn create_response(
 
                 // Update final status based on finish_reason
                 if let Some(reason) = &choice.finish_reason {
+                    finish_seen = true;
                     final_status = crate::services::translate_finish_reason(Some(reason));
+                    incomplete_reason = crate::services::incomplete_reason(reason);
                     log::debug!(
                         "📍 Backend finish_reason: {} → status: {}",
                         reason,
@@ -913,6 +970,7 @@ pub async fn create_response(
                             name: None,
                             arguments: None,
                             error: None,
+                            part: None,
                         };
 
                         dispatch_event(&tx, &mut sequencer, &response_id, &request_id, delta_event)
@@ -954,6 +1012,7 @@ pub async fn create_response(
                                 name: None,
                                 arguments: None,
                                 error: None,
+                                part: None,
                             };
 
                             dispatch_event(
@@ -1086,6 +1145,7 @@ pub async fn create_response(
                                                     name: Some(tool.name.clone()),
                                                     arguments: Some(xml_call.arguments.clone()),
                                                     error: None,
+                                                    part: None,
                                                 };
 
                                                 dispatch_event(
@@ -1125,6 +1185,7 @@ pub async fn create_response(
                                                     name: None,
                                                     arguments: None,
                                                     error: None,
+                                                    part: None,
                                                 };
 
                                                 dispatch_event(
@@ -1184,6 +1245,7 @@ pub async fn create_response(
                                         name: None,
                                         arguments: None,
                                         error: None,
+                                        part: None,
                                     };
 
                                     dispatch_event(
@@ -1335,25 +1397,48 @@ pub async fn create_response(
             }
         }
 
-        // The Chutes API reports a failure after the stream started as a bare JSON object at
-        // the end of the stream, with no `data:` prefix or line ending.
+        // A stream that ended without [DONE]: the Chutes API reports a failure after the stream
+        // started as a bare JSON object at its end, with no `data:` prefix; a backend may also
+        // end with an event that lacks its blank line. Without an error there, a stream that
+        // stopped before a finish reason was cut off.
         if !done && stream_error.is_none() {
-            if let Some(error) = sse_parser
-                .take_unterminated()
-                .and_then(|rest| serde_json::from_str::<Value>(&rest).ok())
-                .and_then(|value| value.get("error").cloned())
-            {
+            let remainder = sse_parser.finish();
+            if remainder.event.as_deref() == Some("[DONE]") {
+                done = true;
+            }
+            let trailing_error = [remainder.event, remainder.text]
+                .into_iter()
+                .flatten()
+                .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+                .find_map(|value| value.get("error").filter(|e| !e.is_null()).cloned());
+            if let Some(error) = trailing_error {
                 log::error!(
                     "❌ Backend reported an error at the end of the stream: {:?}",
                     error
                 );
                 final_status = "failed";
-                stream_error = Some(stream_error_message(&error));
+                stream_error = Some(BackendError::from_stream(&error));
+            } else if !done && !finish_seen {
+                log::error!("❌ Backend stream ended before a finish reason or [DONE]");
+                final_status = "failed";
+                stream_error = Some(BackendError::message(
+                    "The backend stream ended before the response was complete.",
+                ));
             }
         }
 
+        // Items are finished as completed only when the response completed. An incomplete
+        // response finishes its text as incomplete. A failed one finishes nothing: a client
+        // could otherwise act on a tool call that the failure cut off.
+        let failed = final_status == "failed";
+        let item_status = if final_status == "completed" {
+            "completed"
+        } else {
+            "incomplete"
+        };
+
         // Send reasoning.done event if reasoning was emitted
-        if reasoning_started {
+        if reasoning_started && !failed {
             let reasoning_done_event = StreamEvent {
                 type_: "response.reasoning_text.done".to_string(),
                 response: None,
@@ -1370,6 +1455,7 @@ pub async fn create_response(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1388,7 +1474,7 @@ pub async fn create_response(
         }
 
         // Send output_text.done event only if we have text content
-        if !accumulated_text.is_empty() {
+        if !accumulated_text.is_empty() && !failed {
             let text_done_event = StreamEvent {
                 type_: "response.output_text.done".to_string(),
                 response: None,
@@ -1405,6 +1491,7 @@ pub async fn create_response(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1419,6 +1506,7 @@ pub async fn create_response(
             // Send content_part.done event
             let content_done_event = StreamEvent {
                 type_: "response.content_part.done".to_string(),
+                part: Some(output_text_part(&accumulated_text)),
                 response: None,
                 event_id: None,
                 response_id: None,
@@ -1446,7 +1534,7 @@ pub async fn create_response(
         }
 
         // Send output_item.done event for the message (only if we have text)
-        if !accumulated_text.is_empty() {
+        if !accumulated_text.is_empty() && !failed {
             let item_done_event = StreamEvent {
                 type_: "response.output_item.done".to_string(),
                 response: None,
@@ -1461,7 +1549,7 @@ pub async fn create_response(
                     id: message_id.clone(),
                     object: REALTIME_ITEM_OBJECT.to_string(),
                     type_: "message".to_string(),
-                    status: "completed".to_string(),
+                    status: item_status.to_string(),
                     role: Some("assistant".to_string()),
                     content: Some(vec![OutputContent::OutputText {
                         text: accumulated_text.clone(),
@@ -1478,6 +1566,7 @@ pub async fn create_response(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1497,9 +1586,13 @@ pub async fn create_response(
         // Clone tool calls for later use in final response
         let sorted_calls_clone = sorted_calls.clone();
 
-        // Send function_call_arguments.done and output_item.done for each tool call
-        // Tool calls always start at index 1 (message is at index 0)
+        // Send function_call_arguments.done and output_item.done for each tool call, only when
+        // the response completed: the arguments of a call in a failed or length-limited
+        // response may be cut off. Tool calls always start at index 1 (message is at index 0)
         for (idx, call_state) in sorted_calls {
+            if final_status != "completed" {
+                break;
+            }
             let output_idx = idx as u32 + 1;
             let tool =
                 tool_names.client_name(call_state.name.as_deref().unwrap_or("function_call"));
@@ -1539,6 +1632,7 @@ pub async fn create_response(
                 name: Some(function_name.clone()),
                 arguments: Some(call_state.arguments.clone()),
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1585,6 +1679,7 @@ pub async fn create_response(
                 name: None,
                 arguments: None,
                 error: None,
+                part: None,
             };
 
             dispatch_event(
@@ -1611,7 +1706,7 @@ pub async fn create_response(
                 id: reasoning_item_id.unwrap_or_else(|| reasoning_id_seed.clone()),
                 object: REALTIME_ITEM_OBJECT.to_string(),
                 type_: "reasoning".to_string(),
-                status: "completed".to_string(),
+                status: item_status.to_string(),
                 role: Some("assistant".to_string()),
                 content: Some(vec![OutputContent::Reasoning {
                     text: accumulated_reasoning.clone(),
@@ -1629,7 +1724,7 @@ pub async fn create_response(
             id: message_id.clone(),
             object: REALTIME_ITEM_OBJECT.to_string(),
             type_: "message".to_string(),
-            status: "completed".to_string(),
+            status: item_status.to_string(),
             role: Some("assistant".to_string()),
             content: Some(vec![OutputContent::OutputText {
                 text: accumulated_text.clone(),
@@ -1654,7 +1749,12 @@ pub async fn create_response(
                     id: call_state.item_id.clone(),
                     object: REALTIME_ITEM_OBJECT.to_string(),
                     type_: "function_call".to_string(),
-                    status: "completed".to_string(),
+                    // A call converted from XML text was finished while streaming.
+                    status: if call_state.end_emitted {
+                        "completed".to_string()
+                    } else {
+                        item_status.to_string()
+                    },
                     role: None,
                     content: None,
                     call_id: Some(call_state.call_id.clone()),
@@ -1672,20 +1772,26 @@ pub async fn create_response(
         // Determine incomplete_details if status is incomplete
         let incomplete_details = if final_status == "incomplete" {
             Some(IncompleteDetails {
-                reason: "max_output_tokens".to_string(),
+                reason: incomplete_reason.unwrap_or("max_output_tokens").to_string(),
             })
         } else {
             None
         };
+        // A failed response always says why.
+        if failed && stream_error.is_none() {
+            stream_error = Some(BackendError::message(
+                "The backend failed while generating the response.",
+            ));
+        }
 
         let final_response = Response {
             id: response_id.clone(),
             object: "response".to_string(),
             created_at,
             status: final_status.to_string(),
-            error: stream_error.map(|message| crate::models::ResponseError {
-                code: "server_error".to_string(),
-                message,
+            error: stream_error.map(|error| crate::models::ResponseError {
+                code: error.code.unwrap_or_else(|| "server_error".to_string()),
+                message: error.message,
             }),
             incomplete_details,
             model: Some(model_for_response.to_string()),
@@ -1728,10 +1834,10 @@ pub async fn create_response(
             service_tier: req_service_tier.clone(),
         };
 
-        let final_event_type = if final_status == "failed" {
-            "response.failed"
-        } else {
-            "response.completed"
+        let final_event_type = match final_status {
+            "failed" => "response.failed",
+            "incomplete" => "response.incomplete",
+            _ => "response.completed",
         };
         let completed_event = StreamEvent {
             type_: final_event_type.to_string(),
@@ -1749,6 +1855,7 @@ pub async fn create_response(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
 
         dispatch_event(
@@ -1776,17 +1883,25 @@ pub async fn create_response(
             name: None,
             arguments: None,
             error: None,
+            part: None,
         };
 
-        dispatch_event(&tx, &mut sequencer, &response_id, &request_id, done_event).await;
+        // response.failed and response.incomplete are the last event of their streams.
+        if final_event_type == "response.completed" {
+            dispatch_event(&tx, &mut sequencer, &response_id, &request_id, done_event).await;
+        }
 
         log::debug!("🏁 Streaming task completed");
 
-        // Record circuit breaker success
-        let cb_clone = app.circuit_breaker.clone();
-        tokio::spawn(async move {
-            cb_clone.write().await.record_success();
-        });
+        // A stream the backend broke off is a backend failure, as a 5xx answer is.
+        if failed {
+            record_circuit_breaker_failure(app.circuit_breaker.clone());
+        } else {
+            let cb_clone = app.circuit_breaker.clone();
+            tokio::spawn(async move {
+                cb_clone.write().await.record_success();
+            });
+        }
 
         // Log metrics
         if let Ok(elapsed) = request_start.elapsed() {
@@ -1818,57 +1933,107 @@ fn sse_response(
     (headers, Sse::new(stream)).into_response()
 }
 
-/// OpenAI-style error body, `{"error": {"message", "type", "param", "code"}}`.
-fn openai_error_response(status: StatusCode, message: &str) -> axum::response::Response {
-    let error_type = if status.is_server_error() {
+/// An error, in the fields of an OpenAI error object. Clients tell errors apart by `code`
+/// (`context_length_exceeded`, `rate_limit_exceeded`, `invalid_prompt`, ...), so a backend's
+/// code is passed on.
+#[derive(Debug, Default)]
+struct BackendError {
+    message: String,
+    type_: Option<String>,
+    code: Option<String>,
+    param: Option<Value>,
+}
+
+impl BackendError {
+    fn message(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// One of the proxy's own errors, whose code is also its message.
+    fn named(code: &str) -> Self {
+        Self {
+            code: Some(code.to_string()),
+            ..Self::message(code)
+        }
+    }
+
+    /// An error string, or an error object: its `message` (else its `type`), `type`, `code` and
+    /// `param`. A `code` that is not a string, such as an inference engine's HTTP status, is
+    /// left out.
+    fn from_value(value: &Value) -> Option<Self> {
+        if let Some(message) = value.as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            return Some(Self::message(message));
+        }
+        let object = value.as_object()?;
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            message: text("message").or_else(|| text("type"))?,
+            type_: text("type"),
+            code: text("code"),
+            param: object
+                .get("param")
+                .filter(|param| !param.is_null())
+                .cloned(),
+        })
+    }
+
+    /// An error the backend sent after the stream started.
+    fn from_stream(error: &Value) -> Self {
+        Self::from_value(error).unwrap_or_else(|| Self::message(&error.to_string()))
+    }
+
+    /// The error in a backend's error body: OpenAI-style `{"error": {...}}`, the Chutes API's
+    /// `{"detail": ...}` (a message, or the inference engine's error object), `{"error": "..."}`
+    /// or `{"message": "..."}`; else the body's text.
+    fn from_body(raw: &str) -> Self {
+        let parsed: Option<Value> = serde_json::from_str(raw).ok();
+        parsed
+            .as_ref()
+            .and_then(|body| {
+                [
+                    body.get("error").filter(|error| error.is_object()),
+                    body.get("detail"),
+                    body.get("error"),
+                    body.get("message").map(|_| body),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(Self::from_value)
+            })
+            .unwrap_or_else(|| match raw.trim() {
+                "" => Self::message("Unknown backend error"),
+                text => Self::message(text),
+            })
+    }
+}
+
+/// OpenAI-style error body, `{"error": {"message", "type", "param", "code"}}`. Without a type,
+/// the type follows the status.
+fn openai_error_response(status: StatusCode, error: &BackendError) -> axum::response::Response {
+    let default_type = if status.is_server_error() {
         "server_error"
     } else {
         "invalid_request_error"
     };
     let body = serde_json::json!({
         "error": {
-            "message": message,
-            "type": error_type,
-            "param": Value::Null,
-            "code": Value::Null,
+            "message": error.message,
+            "type": error.type_.as_deref().unwrap_or(default_type),
+            "param": error.param,
+            "code": error.code,
         }
     });
     (status, Json(body)).into_response()
-}
-
-/// The message of an error the backend sent after the stream started: the error string
-/// itself, or the error object's `message` (then `type`).
-fn stream_error_message(error: &Value) -> String {
-    if let Some(message) = error.as_str() {
-        return message.to_string();
-    }
-    error
-        .get("message")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| error.to_string())
-}
-
-/// The message in a backend error body: OpenAI-style `{"error": {"message": ...}}`, or the
-/// backend's own `{"detail": "..."}` and `{"error": "..."}`.
-fn backend_error_message(raw: &str) -> String {
-    let parsed: Option<Value> = serde_json::from_str(raw).ok();
-    let message = parsed.as_ref().and_then(|value| {
-        value
-            .get("error")
-            .and_then(|err| err.get("message"))
-            .or_else(|| value.get("detail"))
-            .or_else(|| value.get("error"))
-            .or_else(|| value.get("message"))
-            .and_then(Value::as_str)
-    });
-    match message.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(message) => message.to_string(),
-        None if raw.trim().is_empty() => "Unknown backend error".to_string(),
-        None => raw.trim().to_string(),
-    }
 }
 
 /// For a request without `stream: true`: wait for the stream to finish and return its final
@@ -1897,15 +2062,24 @@ async fn collect_final_response(
             (StatusCode::OK, Json(response)).into_response()
         }
         Some(response) => {
-            let message = response
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("The backend failed while generating the response");
-            openai_error_response(StatusCode::BAD_GATEWAY, message)
+            let text = |pointer: &str| {
+                response
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let error = BackendError {
+                code: text("/error/code"),
+                ..BackendError::message(
+                    &text("/error/message")
+                        .unwrap_or("The backend failed while generating the response".into()),
+                )
+            };
+            openai_error_response(StatusCode::BAD_GATEWAY, &error)
         }
         None => openai_error_response(
             StatusCode::BAD_GATEWAY,
-            "The backend stream ended without a response",
+            &BackendError::message("The backend stream ended without a response"),
         ),
     }
 }
@@ -2169,6 +2343,35 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 json!({"detail": "model not found: missing-model"}),
             ),
+            "context-too-long" => error(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "Input is too long.", "type": "invalid_request_error",
+                                 "param": "input", "code": "context_length_exceeded"}}),
+            ),
+            "rate-limited" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "7")],
+                Json(
+                    json!({"error": {"message": "Slow down.", "type": "rate_limit_error",
+                                      "code": "rate_limit_exceeded"}}),
+                ),
+            )
+                .into_response(),
+            // The Chutes API passes an inference engine's error object on as `detail`.
+            "detail-object" => error(
+                StatusCode::BAD_REQUEST,
+                json!({"detail": {"object": "error", "type": "BadRequestError", "param": null,
+                                  "message": "This model's maximum context length is 8192 tokens.",
+                                  "code": 400}}),
+            ),
+            "error-without-message" => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": {"message": null, "type": "overloaded"}}),
+            ),
+            "slow" => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                error(StatusCode::OK, json!({}))
+            }
             model => {
                 let body = if model == "midstream-error" {
                     sse_body(&[json!({"error": {"message": "engine crashed"}})])
@@ -2209,6 +2412,8 @@ mod tests {
                         ),
                         finish_chunk("stop"),
                     ])
+                } else if let Some(body) = failing_stream(model) {
+                    body
                 } else {
                     sse_body(&[
                         chunk(
@@ -2266,10 +2471,85 @@ mod tests {
         headers
     }
 
-    async fn call(app: &App, body: Value) -> (StatusCode, String, String) {
-        let response = create_response(State(app.clone()), auth(), body.to_string())
+    /// Streams that fail, or stop short, after the backend answered 200.
+    fn failing_stream(model: &str) -> Option<String> {
+        let text = |content: &str| {
+            chunk(
+                json!([{"index": 0, "delta": {"role": "assistant", "content": content}}]),
+                None,
+            )
+        };
+        let engine_crashed = json!({"error": {"message": "engine crashed"}});
+        Some(match model {
+            // A tool call whose arguments are cut off by a backend error.
+            "midstream-tool-error" => sse_body(&[
+                tool_call_chunk("call_abc", "exec_command", "{\"cmd\": \"rm -rf"),
+                engine_crashed,
+            ]),
+            "length-limited" => sse_body(&[text("hel"), finish_chunk("length")]),
+            "content-filtered" => sse_body(&[text("no"), finish_chunk("content_filter")]),
+            "length-tool-call" => sse_body(&[
+                tool_call_chunk("call_abc", "exec_command", "{\"cmd\": \"l"),
+                finish_chunk("length"),
+            ]),
+            // The connection closes cleanly with no finish reason and no [DONE].
+            "eof-no-finish" => format!("data: {}\n\n", text("par")),
+            // The Chutes API's trailing bare JSON error, ended by a line break.
+            "midstream-bare-newline" => format!(
+                "data: {}\n\n{}\n",
+                text("par"),
+                json!({"error": "Unhandled exception during response stream: failed"})
+            ),
+            // An error event that the stream ends before its blank line, or its line break.
+            "midstream-data-unterminated" => {
+                format!("data: {}\n\ndata: {engine_crashed}\n", text("par"))
+            }
+            "midstream-data-no-newline" => {
+                format!("data: {}\n\ndata: {engine_crashed}", text("par"))
+            }
+            "midstream-coded" => sse_body(&[
+                text("par"),
+                json!({"error": {"message": "The prompt was rejected.",
+                                 "type": "invalid_request_error", "code": "invalid_prompt"}}),
+            ]),
+            "midstream-null-message" => sse_body(&[
+                text("par"),
+                json!({"error": {"message": null, "type": "overloaded"}}),
+            ]),
+            // Streams that did finish.
+            "trailing-error-null" => format!(
+                "data: {}\n\ndata: {}\n\n{}",
+                text("hello"),
+                finish_chunk("stop"),
+                json!({"error": null})
+            ),
+            "done-without-blank-line" => format!("data: {}\n\ndata: [DONE]\n", text("hello")),
+            _ => return None,
+        })
+    }
+
+    fn events(body: &str) -> Vec<Value> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect()
+    }
+
+    fn event_types(body: &str) -> Vec<String> {
+        events(body)
+            .iter()
+            .map(|e| e["type"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    async fn call_response(app: &App, body: Value) -> axum::response::Response {
+        create_response(State(app.clone()), auth(), body.to_string())
             .await
-            .unwrap();
+            .into_response()
+    }
+
+    async fn call(app: &App, body: Value) -> (StatusCode, String, String) {
+        let response = call_response(app, body).await;
         let status = response.status();
         let content_type = response
             .headers()
@@ -2411,6 +2691,16 @@ mod tests {
                 "midstream-bare",
                 "Unhandled exception during response stream: failed",
             ),
+            (
+                "eof-no-finish",
+                "The backend stream ended before the response was complete.",
+            ),
+            (
+                "midstream-bare-newline",
+                "Unhandled exception during response stream: failed",
+            ),
+            ("midstream-data-unterminated", "engine crashed"),
+            ("midstream-data-no-newline", "engine crashed"),
         ] {
             let (status, content_type, body) =
                 call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
@@ -2418,8 +2708,25 @@ mod tests {
             assert_eq!(status, StatusCode::OK, "{model}");
             assert!(content_type.starts_with("text/event-stream"), "{model}");
             assert!(!body.contains("\"type\":\"response.completed\""), "{model}");
+            // response.failed is the last event, and nothing was finished before it.
+            let types = event_types(&body);
+            assert_eq!(
+                types.last().map(String::as_str),
+                Some("response.failed"),
+                "{model}: {types:?}"
+            );
+            for done in [
+                "response.output_text.done",
+                "response.content_part.done",
+                "response.output_item.done",
+            ] {
+                assert!(!types.iter().any(|t| t == done), "{model}: {types:?}");
+            }
             let failed = final_event(&body);
             assert_eq!(failed["type"], "response.failed", "{model}");
+            for item in failed["response"]["output"].as_array().unwrap() {
+                assert_eq!(item["status"], "incomplete", "{model}: {item}");
+            }
             assert_eq!(failed["response"]["status"], "failed", "{model}");
             assert_eq!(
                 failed["response"]["error"]["code"], "server_error",
@@ -2438,6 +2745,16 @@ mod tests {
                 "midstream-bare",
                 "Unhandled exception during response stream: failed",
             ),
+            (
+                "eof-no-finish",
+                "The backend stream ended before the response was complete.",
+            ),
+            (
+                "midstream-bare-newline",
+                "Unhandled exception during response stream: failed",
+            ),
+            ("midstream-data-unterminated", "engine crashed"),
+            ("midstream-data-no-newline", "engine crashed"),
         ] {
             let (status, _, body) = call(
                 &app,
@@ -2545,13 +2862,6 @@ mod tests {
         body
     }
 
-    fn events(body: &str) -> Vec<Value> {
-        body.lines()
-            .filter_map(|line| line.strip_prefix("data: "))
-            .filter_map(|data| serde_json::from_str(data).ok())
-            .collect()
-    }
-
     fn function_calls(response: &Value) -> Vec<Value> {
         response["output"]
             .as_array()
@@ -2650,5 +2960,342 @@ mod tests {
         assert_eq!(calls[0]["namespace"], "mcp__calc");
         assert_eq!(calls[0]["name"], "echo");
         assert_eq!(calls[0]["arguments"], "{\"text\":\"hi\"}");
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_cut_off_by_a_failure_is_not_finished() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "midstream-tool-error", "input": "hi", "stream": true}),
+        )
+        .await;
+
+        let types = event_types(&body);
+        assert!(
+            types.contains(&"response.output_item.added".to_string()),
+            "{types:?}"
+        );
+        for finished in [
+            "response.output_tool_call.end",
+            "response.function_call_arguments.done",
+            "response.output_item.done",
+        ] {
+            assert!(!types.iter().any(|t| t == finished), "{types:?}");
+        }
+        assert_eq!(types.last().unwrap(), "response.failed");
+        let failed = final_event(&body);
+        let call = failed["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .expect("the cut-off call");
+        assert_eq!(call["status"], "incomplete");
+    }
+
+    #[tokio::test]
+    async fn a_length_limited_response_is_a_response_incomplete_event() {
+        let (app, _) = test_app(false).await;
+        for (model, reason) in [
+            ("length-limited", "max_output_tokens"),
+            ("content-filtered", "content_filter"),
+        ] {
+            let (_, _, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+
+            let types = event_types(&body);
+            assert_eq!(
+                types.last().map(String::as_str),
+                Some("response.incomplete"),
+                "{model}: {types:?}"
+            );
+            assert!(
+                !types
+                    .iter()
+                    .any(|t| t == "response.completed" || t == "response.failed"),
+                "{model}: {types:?}"
+            );
+            let incomplete = final_event(&body);
+            assert_eq!(incomplete["response"]["status"], "incomplete", "{model}");
+            assert_eq!(
+                incomplete["response"]["incomplete_details"]["reason"], reason,
+                "{model}"
+            );
+            assert!(incomplete["response"].get("error").is_none(), "{model}");
+            // The partial message is finished, as incomplete.
+            let message_done = events(&body)
+                .into_iter()
+                .find(|e| e["type"] == "response.output_item.done")
+                .expect("output_item.done for the message");
+            assert_eq!(message_done["item"]["status"], "incomplete", "{model}");
+
+            let (status, _, body) = call(
+                &app,
+                json!({"model": model, "input": "hi", "stream": false}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{model}");
+            let response: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(response["status"], "incomplete", "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_cut_off_by_the_length_limit_is_not_finished() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "length-tool-call", "input": "hi", "stream": true}),
+        )
+        .await;
+
+        let types = event_types(&body);
+        assert!(
+            !types
+                .iter()
+                .any(|t| t == "response.function_call_arguments.done"),
+            "{types:?}"
+        );
+        assert!(
+            !events(&body)
+                .iter()
+                .any(|e| e["type"] == "response.output_item.done"
+                    && e["item"]["type"] == "function_call"),
+            "{types:?}"
+        );
+        assert_eq!(types.last().unwrap(), "response.incomplete");
+        let call = final_event(&body)["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .cloned()
+            .expect("the cut-off call");
+        assert_eq!(call["status"], "incomplete");
+    }
+
+    #[tokio::test]
+    async fn a_completed_response_ends_with_response_completed_and_response_done() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+        let types = event_types(&body);
+        assert_eq!(
+            types[types.len() - 2..],
+            ["response.completed", "response.done"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_finished_is_not_failed_by_what_follows() {
+        let (app, _) = test_app(false).await;
+        for model in ["trailing-error-null", "done-without-blank-line"] {
+            let (_, _, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            let types = event_types(&body);
+            assert_eq!(
+                types[types.len() - 2..],
+                ["response.completed", "response.done"],
+                "{model}"
+            );
+            assert_eq!(final_event(&body)["response"]["status"], "completed");
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_error_code_type_param_and_retry_after_are_kept() {
+        let (app, _) = test_app(false).await;
+        for stream in [true, false] {
+            for (model, status, message, type_, code, param) in [
+                (
+                    "context-too-long",
+                    StatusCode::BAD_REQUEST,
+                    "Input is too long.",
+                    json!("invalid_request_error"),
+                    json!("context_length_exceeded"),
+                    json!("input"),
+                ),
+                (
+                    "rate-limited",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Slow down.",
+                    json!("rate_limit_error"),
+                    json!("rate_limit_exceeded"),
+                    Value::Null,
+                ),
+                // A code that is not a string (the engine's HTTP status) is left out.
+                (
+                    "detail-object",
+                    StatusCode::BAD_REQUEST,
+                    "This model's maximum context length is 8192 tokens.",
+                    json!("BadRequestError"),
+                    Value::Null,
+                    Value::Null,
+                ),
+                (
+                    "error-without-message",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded",
+                    json!("overloaded"),
+                    Value::Null,
+                    Value::Null,
+                ),
+            ] {
+                let response = call_response(
+                    &app,
+                    json!({"model": model, "input": "hi", "stream": stream}),
+                )
+                .await;
+                assert_eq!(response.status(), status, "{model}");
+                let retry_after = response.headers().get("retry-after").cloned();
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                let error = &error["error"];
+                assert_eq!(error["message"], message, "{model}");
+                assert_eq!(error["type"], type_, "{model}");
+                assert_eq!(error["code"], code, "{model}");
+                assert_eq!(error["param"], param, "{model}");
+                if model == "rate-limited" {
+                    assert_eq!(retry_after.unwrap(), "7");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_midstream_error_keeps_its_code() {
+        let (app, _) = test_app(false).await;
+        for (model, code, message) in [
+            (
+                "midstream-coded",
+                "invalid_prompt",
+                "The prompt was rejected.",
+            ),
+            ("midstream-null-message", "server_error", "overloaded"),
+        ] {
+            let (_, _, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            let failed = final_event(&body);
+            assert_eq!(failed["type"], "response.failed", "{model}");
+            assert_eq!(failed["response"]["error"]["code"], code, "{model}");
+            assert_eq!(failed["response"]["error"]["message"], message, "{model}");
+
+            let (status, _, body) = call(
+                &app,
+                json!({"model": model, "input": "hi", "stream": false}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{model}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["code"], code, "{model}");
+            assert_eq!(error["error"]["message"], message, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proxys_own_errors_are_openai_error_bodies() {
+        let (app, _) = test_app(false).await;
+        let mut unreachable = app.clone();
+        unreachable.backend_url = "http://127.0.0.1:1/v1/chat/completions".to_string();
+        let mut impatient = app.clone();
+        impatient.client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        for (app, body, status, code) in [
+            (
+                &app,
+                json!({"model": "ok-model", "input": "hi", "background": true}),
+                StatusCode::BAD_REQUEST,
+                "background_not_supported",
+            ),
+            (
+                &unreachable,
+                json!({"model": "ok-model", "input": "hi", "stream": true}),
+                StatusCode::BAD_GATEWAY,
+                "backend_unavailable",
+            ),
+            (
+                &impatient,
+                json!({"model": "slow", "input": "hi", "stream": true}),
+                StatusCode::GATEWAY_TIMEOUT,
+                "backend_timeout",
+            ),
+        ] {
+            let (got, content_type, body) = call(app, body).await;
+            assert_eq!(got, status, "{code}");
+            assert!(content_type.starts_with("application/json"), "{code}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["code"], code);
+            assert_eq!(error["error"]["message"], code);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stream_starts_with_response_created_and_response_in_progress() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+        let events = events(&body);
+        assert_eq!(events[0]["type"], "response.created");
+        assert_eq!(events[1]["type"], "response.in_progress");
+        assert_eq!(events[1]["response"]["status"], "in_progress");
+        assert_eq!(events[1]["response"]["id"], events[0]["response"]["id"]);
+        let sequence: Vec<u64> = events
+            .iter()
+            .map(|e| e["sequence_number"].as_u64().unwrap())
+            .collect();
+        assert!(
+            sequence.windows(2).all(|w| w[1] == w[0] + 1),
+            "{sequence:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_part_events_carry_their_part() {
+        let (app, _) = test_app(false).await;
+        let (_, _, body) = call(
+            &app,
+            json!({"model": "ok-model", "input": "hi", "stream": true}),
+        )
+        .await;
+        let part = |type_: &str| {
+            events(&body)
+                .into_iter()
+                .find(|e| e["type"] == type_)
+                .unwrap_or_else(|| panic!("{type_}"))["part"]
+                .clone()
+        };
+        assert_eq!(
+            part("response.content_part.added"),
+            json!({"type": "output_text", "text": "", "annotations": []})
+        );
+        assert_eq!(
+            part("response.content_part.done"),
+            json!({"type": "output_text", "text": "hello", "annotations": []})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_midway_counts_as_a_backend_failure() {
+        let (app, _) = test_app(true).await;
+        for model in [
+            "server-fail",
+            "server-fail",
+            "server-fail",
+            "server-fail",
+            "midstream-error",
+        ] {
+            call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(app.circuit_breaker.read().await.is_open);
     }
 }

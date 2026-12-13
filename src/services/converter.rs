@@ -890,10 +890,20 @@ pub fn translate_finish_reason(finish_reason: Option<&str>) -> &'static str {
     match finish_reason {
         Some("stop") => "completed",
         Some("length") => "incomplete",
-        Some("content_filter") => "failed",
+        Some("content_filter") => "incomplete",
         Some("tool_calls") => "completed",
         Some(_) => "completed",
         None => "in_progress",
+    }
+}
+
+/// The Responses API's `incomplete_details.reason` for a Chat Completions finish reason that
+/// leaves the response incomplete.
+pub fn incomplete_reason(finish_reason: &str) -> Option<&'static str> {
+    match finish_reason {
+        "length" => Some("max_output_tokens"),
+        "content_filter" => Some("content_filter"),
+        _ => None,
     }
 }
 
