@@ -310,7 +310,20 @@ fn warn_unsupported_features(req: &ResponseRequest) {
     }
 }
 
+/// `POST /v1/responses`. The proxy's own errors (invalid requests, an unreachable backend) are
+/// OpenAI error bodies too, whose `code` names the error.
 pub async fn create_response(
+    state: State<App>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    match respond(state, headers, body).await {
+        Ok(response) => response,
+        Err((status, code)) => openai_error_response(status, &BackendError::named(code)),
+    }
+}
+
+async fn respond(
     State(app): State<App>,
     headers: HeaderMap,
     body: String,
@@ -583,7 +596,11 @@ pub async fn create_response(
     let res = backend_req.json(&chat_req).send().await.map_err(|e| {
         log::error!("❌ Backend connection failed: {}", e);
         record_circuit_breaker_failure(app.circuit_breaker.clone());
-        (StatusCode::BAD_GATEWAY, "backend_unavailable")
+        if e.is_timeout() {
+            (StatusCode::GATEWAY_TIMEOUT, "backend_timeout")
+        } else {
+            (StatusCode::BAD_GATEWAY, "backend_unavailable")
+        }
     })?;
 
     let status = res.status();
@@ -597,6 +614,7 @@ pub async fn create_response(
             record_circuit_breaker_failure(app.circuit_breaker.clone());
         }
 
+        let retry_after = res.headers().get(reqwest::header::RETRY_AFTER).cloned();
         let error_body = read_bounded_error(res).await;
 
         log::error!(
@@ -607,16 +625,22 @@ pub async fn create_response(
             error_body.len()
         );
 
-        // The backend's status and message, as JSON, for streaming requests too: the Responses
+        // The backend's status and error, as JSON, for streaming requests too: the Responses
         // API answers a request it rejects with an HTTP error before any stream starts.
-        let mut message = backend_error_message(&error_body);
+        let mut error = BackendError::from_body(&error_body);
         if status == StatusCode::NOT_FOUND {
             let models = get_available_models(&app).await;
             if !models.is_empty() {
-                message = build_model_list_content(&backend_model_for_error, &models);
+                error.message = build_model_list_content(&backend_model_for_error, &models);
             }
         }
-        return Ok(openai_error_response(status, &message));
+        let mut response = openai_error_response(status, &error);
+        if let Some(retry_after) = retry_after {
+            response
+                .headers_mut()
+                .insert(axum::http::header::RETRY_AFTER, retry_after);
+        }
+        return Ok(response);
     }
 
     log::info!("✅ Backend responded successfully ({})", status);
@@ -802,7 +826,7 @@ pub async fn create_response(
         // Why the response is incomplete, when the backend's finish reason makes it so.
         let mut incomplete_reason: Option<&'static str> = None;
         // Why the backend failed after the stream started, sent as response.failed.
-        let mut stream_error: Option<String> = None;
+        let mut stream_error: Option<BackendError> = None;
         let mut total_input_tokens = 0u32;
         let mut total_output_tokens = 0u32;
         let mut backend_chunk_num = 0u32;
@@ -822,7 +846,8 @@ pub async fn create_response(
                 Err(e) => {
                     log::error!("❌ Error reading chunk from stream: {}", e);
                     final_status = "failed";
-                    stream_error = Some("The backend stream was interrupted.".to_string());
+                    stream_error =
+                        Some(BackendError::message("The backend stream was interrupted."));
                     break;
                 }
             };
@@ -857,7 +882,7 @@ pub async fn create_response(
                 if let Some(error) = &chunk.error {
                     log::error!("❌ Backend returned error in chunk: {:?}", error);
                     final_status = "failed";
-                    stream_error = Some(stream_error_message(error));
+                    stream_error = Some(BackendError::from_stream(error));
                     done = true;
                     break;
                 }
@@ -1353,12 +1378,13 @@ pub async fn create_response(
                     error
                 );
                 final_status = "failed";
-                stream_error = Some(stream_error_message(&error));
+                stream_error = Some(BackendError::from_stream(&error));
             } else if !done && !finish_seen {
                 log::error!("❌ Backend stream ended before a finish reason or [DONE]");
                 final_status = "failed";
-                stream_error =
-                    Some("The backend stream ended before the response was complete.".to_string());
+                stream_error = Some(BackendError::message(
+                    "The backend stream ended before the response was complete.",
+                ));
             }
         }
 
@@ -1698,7 +1724,9 @@ pub async fn create_response(
         };
         // A failed response always says why.
         if failed && stream_error.is_none() {
-            stream_error = Some("The backend failed while generating the response.".to_string());
+            stream_error = Some(BackendError::message(
+                "The backend failed while generating the response.",
+            ));
         }
 
         let final_response = Response {
@@ -1706,9 +1734,9 @@ pub async fn create_response(
             object: "response".to_string(),
             created_at,
             status: final_status.to_string(),
-            error: stream_error.map(|message| crate::models::ResponseError {
-                code: "server_error".to_string(),
-                message,
+            error: stream_error.map(|error| crate::models::ResponseError {
+                code: error.code.unwrap_or_else(|| "server_error".to_string()),
+                message: error.message,
             }),
             incomplete_details,
             model: Some(model_for_response.to_string()),
@@ -1848,57 +1876,107 @@ fn sse_response(
     (headers, Sse::new(stream)).into_response()
 }
 
-/// OpenAI-style error body, `{"error": {"message", "type", "param", "code"}}`.
-fn openai_error_response(status: StatusCode, message: &str) -> axum::response::Response {
-    let error_type = if status.is_server_error() {
+/// An error, in the fields of an OpenAI error object. Clients tell errors apart by `code`
+/// (`context_length_exceeded`, `rate_limit_exceeded`, `invalid_prompt`, ...), so a backend's
+/// code is passed on.
+#[derive(Debug, Default)]
+struct BackendError {
+    message: String,
+    type_: Option<String>,
+    code: Option<String>,
+    param: Option<Value>,
+}
+
+impl BackendError {
+    fn message(message: &str) -> Self {
+        Self {
+            message: message.to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// One of the proxy's own errors, whose code is also its message.
+    fn named(code: &str) -> Self {
+        Self {
+            code: Some(code.to_string()),
+            ..Self::message(code)
+        }
+    }
+
+    /// An error string, or an error object: its `message` (else its `type`), `type`, `code` and
+    /// `param`. A `code` that is not a string, such as an inference engine's HTTP status, is
+    /// left out.
+    fn from_value(value: &Value) -> Option<Self> {
+        if let Some(message) = value.as_str().map(str::trim).filter(|m| !m.is_empty()) {
+            return Some(Self::message(message));
+        }
+        let object = value.as_object()?;
+        let text = |key: &str| {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        Some(Self {
+            message: text("message").or_else(|| text("type"))?,
+            type_: text("type"),
+            code: text("code"),
+            param: object
+                .get("param")
+                .filter(|param| !param.is_null())
+                .cloned(),
+        })
+    }
+
+    /// An error the backend sent after the stream started.
+    fn from_stream(error: &Value) -> Self {
+        Self::from_value(error).unwrap_or_else(|| Self::message(&error.to_string()))
+    }
+
+    /// The error in a backend's error body: OpenAI-style `{"error": {...}}`, the Chutes API's
+    /// `{"detail": ...}` (a message, or the inference engine's error object), `{"error": "..."}`
+    /// or `{"message": "..."}`; else the body's text.
+    fn from_body(raw: &str) -> Self {
+        let parsed: Option<Value> = serde_json::from_str(raw).ok();
+        parsed
+            .as_ref()
+            .and_then(|body| {
+                [
+                    body.get("error").filter(|error| error.is_object()),
+                    body.get("detail"),
+                    body.get("error"),
+                    body.get("message").map(|_| body),
+                ]
+                .into_iter()
+                .flatten()
+                .find_map(Self::from_value)
+            })
+            .unwrap_or_else(|| match raw.trim() {
+                "" => Self::message("Unknown backend error"),
+                text => Self::message(text),
+            })
+    }
+}
+
+/// OpenAI-style error body, `{"error": {"message", "type", "param", "code"}}`. Without a type,
+/// the type follows the status.
+fn openai_error_response(status: StatusCode, error: &BackendError) -> axum::response::Response {
+    let default_type = if status.is_server_error() {
         "server_error"
     } else {
         "invalid_request_error"
     };
     let body = serde_json::json!({
         "error": {
-            "message": message,
-            "type": error_type,
-            "param": Value::Null,
-            "code": Value::Null,
+            "message": error.message,
+            "type": error.type_.as_deref().unwrap_or(default_type),
+            "param": error.param,
+            "code": error.code,
         }
     });
     (status, Json(body)).into_response()
-}
-
-/// The message of an error the backend sent after the stream started: the error string
-/// itself, or the error object's `message` (then `type`).
-fn stream_error_message(error: &Value) -> String {
-    if let Some(message) = error.as_str() {
-        return message.to_string();
-    }
-    error
-        .get("message")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| error.to_string())
-}
-
-/// The message in a backend error body: OpenAI-style `{"error": {"message": ...}}`, or the
-/// backend's own `{"detail": "..."}` and `{"error": "..."}`.
-fn backend_error_message(raw: &str) -> String {
-    let parsed: Option<Value> = serde_json::from_str(raw).ok();
-    let message = parsed.as_ref().and_then(|value| {
-        value
-            .get("error")
-            .and_then(|err| err.get("message"))
-            .or_else(|| value.get("detail"))
-            .or_else(|| value.get("error"))
-            .or_else(|| value.get("message"))
-            .and_then(Value::as_str)
-    });
-    match message.map(str::trim).filter(|m| !m.is_empty()) {
-        Some(message) => message.to_string(),
-        None if raw.trim().is_empty() => "Unknown backend error".to_string(),
-        None => raw.trim().to_string(),
-    }
 }
 
 /// For a request without `stream: true`: wait for the stream to finish and return its final
@@ -1927,15 +2005,24 @@ async fn collect_final_response(
             (StatusCode::OK, Json(response)).into_response()
         }
         Some(response) => {
-            let message = response
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("The backend failed while generating the response");
-            openai_error_response(StatusCode::BAD_GATEWAY, message)
+            let text = |pointer: &str| {
+                response
+                    .pointer(pointer)
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            };
+            let error = BackendError {
+                code: text("/error/code"),
+                ..BackendError::message(
+                    &text("/error/message")
+                        .unwrap_or("The backend failed while generating the response".into()),
+                )
+            };
+            openai_error_response(StatusCode::BAD_GATEWAY, &error)
         }
         None => openai_error_response(
             StatusCode::BAD_GATEWAY,
-            "The backend stream ended without a response",
+            &BackendError::message("The backend stream ended without a response"),
         ),
     }
 }
@@ -2195,6 +2282,35 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 json!({"detail": "model not found: missing-model"}),
             ),
+            "context-too-long" => error(
+                StatusCode::BAD_REQUEST,
+                json!({"error": {"message": "Input is too long.", "type": "invalid_request_error",
+                                 "param": "input", "code": "context_length_exceeded"}}),
+            ),
+            "rate-limited" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [("retry-after", "7")],
+                Json(
+                    json!({"error": {"message": "Slow down.", "type": "rate_limit_error",
+                                      "code": "rate_limit_exceeded"}}),
+                ),
+            )
+                .into_response(),
+            // The Chutes API passes an inference engine's error object on as `detail`.
+            "detail-object" => error(
+                StatusCode::BAD_REQUEST,
+                json!({"detail": {"object": "error", "type": "BadRequestError", "param": null,
+                                  "message": "This model's maximum context length is 8192 tokens.",
+                                  "code": 400}}),
+            ),
+            "error-without-message" => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": {"message": null, "type": "overloaded"}}),
+            ),
+            "slow" => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                error(StatusCode::OK, json!({}))
+            }
             model => {
                 let body = if model == "midstream-error" {
                     sse_body(&[json!({"error": {"message": "engine crashed"}})])
@@ -2312,6 +2428,15 @@ mod tests {
             "midstream-data-no-newline" => {
                 format!("data: {}\n\ndata: {engine_crashed}", text("par"))
             }
+            "midstream-coded" => sse_body(&[
+                text("par"),
+                json!({"error": {"message": "The prompt was rejected.",
+                                 "type": "invalid_request_error", "code": "invalid_prompt"}}),
+            ]),
+            "midstream-null-message" => sse_body(&[
+                text("par"),
+                json!({"error": {"message": null, "type": "overloaded"}}),
+            ]),
             // Streams that did finish.
             "trailing-error-null" => format!(
                 "data: {}\n\ndata: {}\n\n{}",
@@ -2338,10 +2463,14 @@ mod tests {
             .collect()
     }
 
-    async fn call(app: &App, body: Value) -> (StatusCode, String, String) {
-        let response = create_response(State(app.clone()), auth(), body.to_string())
+    async fn call_response(app: &App, body: Value) -> axum::response::Response {
+        create_response(State(app.clone()), auth(), body.to_string())
             .await
-            .unwrap();
+            .into_response()
+    }
+
+    async fn call(app: &App, body: Value) -> (StatusCode, String, String) {
+        let response = call_response(app, body).await;
         let status = response.status();
         let content_type = response
             .headers()
@@ -2780,6 +2909,135 @@ mod tests {
                 "{model}"
             );
             assert_eq!(final_event(&body)["response"]["status"], "completed");
+        }
+    }
+
+    #[tokio::test]
+    async fn backend_error_code_type_param_and_retry_after_are_kept() {
+        let (app, _) = test_app(false).await;
+        for stream in [true, false] {
+            for (model, status, message, type_, code, param) in [
+                (
+                    "context-too-long",
+                    StatusCode::BAD_REQUEST,
+                    "Input is too long.",
+                    json!("invalid_request_error"),
+                    json!("context_length_exceeded"),
+                    json!("input"),
+                ),
+                (
+                    "rate-limited",
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "Slow down.",
+                    json!("rate_limit_error"),
+                    json!("rate_limit_exceeded"),
+                    Value::Null,
+                ),
+                // A code that is not a string (the engine's HTTP status) is left out.
+                (
+                    "detail-object",
+                    StatusCode::BAD_REQUEST,
+                    "This model's maximum context length is 8192 tokens.",
+                    json!("BadRequestError"),
+                    Value::Null,
+                    Value::Null,
+                ),
+                (
+                    "error-without-message",
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "overloaded",
+                    json!("overloaded"),
+                    Value::Null,
+                    Value::Null,
+                ),
+            ] {
+                let response = call_response(
+                    &app,
+                    json!({"model": model, "input": "hi", "stream": stream}),
+                )
+                .await;
+                assert_eq!(response.status(), status, "{model}");
+                let retry_after = response.headers().get("retry-after").cloned();
+                let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let error: Value = serde_json::from_slice(&bytes).unwrap();
+                let error = &error["error"];
+                assert_eq!(error["message"], message, "{model}");
+                assert_eq!(error["type"], type_, "{model}");
+                assert_eq!(error["code"], code, "{model}");
+                assert_eq!(error["param"], param, "{model}");
+                if model == "rate-limited" {
+                    assert_eq!(retry_after.unwrap(), "7");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_midstream_error_keeps_its_code() {
+        let (app, _) = test_app(false).await;
+        for (model, code, message) in [
+            (
+                "midstream-coded",
+                "invalid_prompt",
+                "The prompt was rejected.",
+            ),
+            ("midstream-null-message", "server_error", "overloaded"),
+        ] {
+            let (_, _, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            let failed = final_event(&body);
+            assert_eq!(failed["type"], "response.failed", "{model}");
+            assert_eq!(failed["response"]["error"]["code"], code, "{model}");
+            assert_eq!(failed["response"]["error"]["message"], message, "{model}");
+
+            let (status, _, body) = call(
+                &app,
+                json!({"model": model, "input": "hi", "stream": false}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{model}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["code"], code, "{model}");
+            assert_eq!(error["error"]["message"], message, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_proxys_own_errors_are_openai_error_bodies() {
+        let (app, _) = test_app(false).await;
+        let mut unreachable = app.clone();
+        unreachable.backend_url = "http://127.0.0.1:1/v1/chat/completions".to_string();
+        let mut impatient = app.clone();
+        impatient.client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        for (app, body, status, code) in [
+            (
+                &app,
+                json!({"model": "ok-model", "input": "hi", "background": true}),
+                StatusCode::BAD_REQUEST,
+                "background_not_supported",
+            ),
+            (
+                &unreachable,
+                json!({"model": "ok-model", "input": "hi", "stream": true}),
+                StatusCode::BAD_GATEWAY,
+                "backend_unavailable",
+            ),
+            (
+                &impatient,
+                json!({"model": "slow", "input": "hi", "stream": true}),
+                StatusCode::GATEWAY_TIMEOUT,
+                "backend_timeout",
+            ),
+        ] {
+            let (got, content_type, body) = call(app, body).await;
+            assert_eq!(got, status, "{code}");
+            assert!(content_type.starts_with("application/json"), "{code}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["code"], code);
+            assert_eq!(error["error"]["message"], code);
         }
     }
 
