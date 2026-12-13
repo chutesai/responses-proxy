@@ -797,6 +797,8 @@ pub async fn create_response(
         let mut reasoning_item_id: Option<String> = None;
         let mut done = false;
         let mut final_status = "completed";
+        // Whether the backend sent a finish reason.
+        let mut finish_seen = false;
         // Why the response is incomplete, when the backend's finish reason makes it so.
         let mut incomplete_reason: Option<&'static str> = None;
         // Why the backend failed after the stream started, sent as response.failed.
@@ -879,6 +881,7 @@ pub async fn create_response(
 
                 // Update final status based on finish_reason
                 if let Some(reason) = &choice.finish_reason {
+                    finish_seen = true;
                     final_status = crate::services::translate_finish_reason(Some(reason));
                     incomplete_reason = crate::services::incomplete_reason(reason);
                     log::debug!(
@@ -1330,20 +1333,32 @@ pub async fn create_response(
             }
         }
 
-        // The Chutes API reports a failure after the stream started as a bare JSON object at
-        // the end of the stream, with no `data:` prefix or line ending.
+        // A stream that ended without [DONE]: the Chutes API reports a failure after the stream
+        // started as a bare JSON object at its end, with no `data:` prefix; a backend may also
+        // end with an event that lacks its blank line. Without an error there, a stream that
+        // stopped before a finish reason was cut off.
         if !done && stream_error.is_none() {
-            if let Some(error) = sse_parser
-                .take_unterminated()
-                .and_then(|rest| serde_json::from_str::<Value>(&rest).ok())
-                .and_then(|value| value.get("error").cloned())
-            {
+            let remainder = sse_parser.finish();
+            if remainder.event.as_deref() == Some("[DONE]") {
+                done = true;
+            }
+            let trailing_error = [remainder.event, remainder.text]
+                .into_iter()
+                .flatten()
+                .filter_map(|text| serde_json::from_str::<Value>(&text).ok())
+                .find_map(|value| value.get("error").filter(|e| !e.is_null()).cloned());
+            if let Some(error) = trailing_error {
                 log::error!(
                     "❌ Backend reported an error at the end of the stream: {:?}",
                     error
                 );
                 final_status = "failed";
                 stream_error = Some(stream_error_message(&error));
+            } else if !done && !finish_seen {
+                log::error!("❌ Backend stream ended before a finish reason or [DONE]");
+                final_status = "failed";
+                stream_error =
+                    Some("The backend stream ended before the response was complete.".to_string());
             }
         }
 
@@ -2282,6 +2297,29 @@ mod tests {
                 tool_call_chunk("call_abc", "exec_command", "{\"cmd\": \"l"),
                 finish_chunk("length"),
             ]),
+            // The connection closes cleanly with no finish reason and no [DONE].
+            "eof-no-finish" => format!("data: {}\n\n", text("par")),
+            // The Chutes API's trailing bare JSON error, ended by a line break.
+            "midstream-bare-newline" => format!(
+                "data: {}\n\n{}\n",
+                text("par"),
+                json!({"error": "Unhandled exception during response stream: failed"})
+            ),
+            // An error event that the stream ends before its blank line, or its line break.
+            "midstream-data-unterminated" => {
+                format!("data: {}\n\ndata: {engine_crashed}\n", text("par"))
+            }
+            "midstream-data-no-newline" => {
+                format!("data: {}\n\ndata: {engine_crashed}", text("par"))
+            }
+            // Streams that did finish.
+            "trailing-error-null" => format!(
+                "data: {}\n\ndata: {}\n\n{}",
+                text("hello"),
+                finish_chunk("stop"),
+                json!({"error": null})
+            ),
+            "done-without-blank-line" => format!("data: {}\n\ndata: [DONE]\n", text("hello")),
             _ => return None,
         })
     }
@@ -2445,6 +2483,16 @@ mod tests {
                 "midstream-bare",
                 "Unhandled exception during response stream: failed",
             ),
+            (
+                "eof-no-finish",
+                "The backend stream ended before the response was complete.",
+            ),
+            (
+                "midstream-bare-newline",
+                "Unhandled exception during response stream: failed",
+            ),
+            ("midstream-data-unterminated", "engine crashed"),
+            ("midstream-data-no-newline", "engine crashed"),
         ] {
             let (status, content_type, body) =
                 call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
@@ -2489,6 +2537,16 @@ mod tests {
                 "midstream-bare",
                 "Unhandled exception during response stream: failed",
             ),
+            (
+                "eof-no-finish",
+                "The backend stream ended before the response was complete.",
+            ),
+            (
+                "midstream-bare-newline",
+                "Unhandled exception during response stream: failed",
+            ),
+            ("midstream-data-unterminated", "engine crashed"),
+            ("midstream-data-no-newline", "engine crashed"),
         ] {
             let (status, _, body) = call(
                 &app,
@@ -2707,6 +2765,22 @@ mod tests {
             types[types.len() - 2..],
             ["response.completed", "response.done"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_finished_is_not_failed_by_what_follows() {
+        let (app, _) = test_app(false).await;
+        for model in ["trailing-error-null", "done-without-blank-line"] {
+            let (_, _, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            let types = event_types(&body);
+            assert_eq!(
+                types[types.len() - 2..],
+                ["response.completed", "response.done"],
+                "{model}"
+            );
+            assert_eq!(final_event(&body)["response"]["status"], "completed");
+        }
     }
 
     #[tokio::test]
