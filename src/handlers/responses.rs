@@ -28,8 +28,7 @@ use crate::models::{
 };
 use crate::services::{
     build_model_list_content, convert_to_chat_completions, extract_client_key,
-    format_backend_error, get_available_models, mask_token, model_supports_feature,
-    normalize_model_name, SseEventParser,
+    get_available_models, mask_token, model_supports_feature, normalize_model_name, SseEventParser,
 };
 use crate::utils::{
     dump_backend_chunk, dump_backend_request, dump_request, dump_stream_event,
@@ -608,58 +607,16 @@ pub async fn create_response(
             error_body.len()
         );
 
-        if !client_wants_stream {
-            let mut message = backend_error_message(&error_body);
-            if status == StatusCode::NOT_FOUND {
-                let models = get_available_models(&app).await;
-                if !models.is_empty() {
-                    message = build_model_list_content(&backend_model_for_error, &models);
-                }
-            }
-            return Ok(openai_error_response(status, &message));
-        }
-
-        // Create error stream for non-success responses
-        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
-
-        // Handle 404 with model list
+        // The backend's status and message, as JSON, for streaming requests too: the Responses
+        // API answers a request it rejects with an HTTP error before any stream starts.
+        let mut message = backend_error_message(&error_body);
         if status == StatusCode::NOT_FOUND {
             let models = get_available_models(&app).await;
             if !models.is_empty() {
-                log::info!(
-                    "💡 Model '{}' not found - sending model list",
-                    backend_model_for_error
-                );
-                send_error_response(
-                    tx,
-                    backend_model_for_error.to_string(),
-                    build_model_list_content(&backend_model_for_error, &models),
-                    "model_not_found".to_string(),
-                );
-            } else {
-                send_error_response(
-                    tx,
-                    backend_model_for_error.to_string(),
-                    format_backend_error(&error_body, &error_body),
-                    "backend_error".to_string(),
-                );
+                message = build_model_list_content(&backend_model_for_error, &models);
             }
-        } else {
-            send_error_response(
-                tx,
-                backend_model_for_error.to_string(),
-                format_backend_error(&error_body, &error_body),
-                "backend_error".to_string(),
-            );
         }
-
-        let mut out_headers = HeaderMap::new();
-        out_headers.insert("cache-control", "no-cache".parse().unwrap());
-        out_headers.insert("connection", "keep-alive".parse().unwrap());
-        out_headers.insert("x-accel-buffering", "no".parse().unwrap());
-        out_headers.insert("content-type", "text/event-stream".parse().unwrap());
-
-        return Ok(sse_response(out_headers, rx));
+        return Ok(openai_error_response(status, &message));
     }
 
     log::info!("✅ Backend responded successfully ({})", status);
@@ -2075,78 +2032,6 @@ async fn read_bounded_error(res: reqwest::Response) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Create an error response as a channel sender
-fn send_error_response(
-    tx: tokio::sync::mpsc::Sender<String>,
-    model: String,
-    error_message: String,
-    error_code: String,
-) {
-    tokio::spawn(async move {
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let created_at = timestamp.as_secs();
-        let response_id = format!("resp_{:x}", timestamp.as_nanos());
-
-        let error_event = StreamEvent {
-            type_: "response.failed".to_string(),
-            event_id: Some(format!("evt_{response_id}_0001")),
-            response_id: Some(response_id.clone()),
-            response: Some(Response {
-                id: response_id,
-                object: "response".to_string(),
-                created_at,
-                status: "failed".to_string(),
-                error: Some(crate::models::ResponseError {
-                    code: error_code,
-                    message: error_message,
-                }),
-                incomplete_details: None,
-                model: Some(model),
-                output: vec![],
-                usage: None,
-                metadata: None,
-                instructions: None,
-                tools: None,
-                tool_choice: None,
-                parallel_tool_calls: None,
-                temperature: None,
-                top_p: None,
-                max_output_tokens: None,
-                store: Some(false),
-                previous_response_id: None,
-                reasoning: None,
-                background: None,
-                max_tool_calls: None,
-                text: None,
-                prompt: None,
-                truncation: None,
-                conversation: None,
-                top_logprobs: None,
-                user: None,
-                safety_identifier: None,
-                prompt_cache_key: None,
-                service_tier: None,
-            }),
-            item_id: None,
-            output_index: None,
-            content_index: None,
-            delta: None,
-            text: None,
-            item: None,
-            sequence_number: Some(1),
-            call_id: None,
-            name: None,
-            arguments: None,
-            error: None,
-        };
-
-        if let Ok(json) = serde_json::to_string(&error_event) {
-            dump_stream_event(&json, "error", 1);
-            let _ = tx.send(json).await;
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2196,6 +2081,10 @@ mod tests {
             "server-fail" => error(
                 StatusCode::BAD_GATEWAY,
                 json!({"detail": "upstream failed"}),
+            ),
+            "missing-model" => error(
+                StatusCode::NOT_FOUND,
+                json!({"detail": "model not found: missing-model"}),
             ),
             model => {
                 let body = if model == "midstream-error" {
@@ -2366,6 +2255,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streaming_backend_errors_keep_their_status() {
+        let (app, _) = test_app(false).await;
+        for (model, status, message) in [
+            (
+                "auth-fail",
+                StatusCode::UNAUTHORIZED,
+                "Authentication required.",
+            ),
+            ("bad-request", StatusCode::BAD_REQUEST, "rejected parameter"),
+            (
+                "missing-model",
+                StatusCode::NOT_FOUND,
+                "model not found: missing-model",
+            ),
+            ("server-fail", StatusCode::BAD_GATEWAY, "upstream failed"),
+        ] {
+            let (got, content_type, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+            assert_eq!(got, status, "{model}");
+            assert!(content_type.starts_with("application/json"), "{model}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["message"], message, "{model}");
+        }
+    }
+
+    #[tokio::test]
     async fn non_streaming_midstream_failure_is_an_error() {
         let (app, _) = test_app(false).await;
         let (status, _, body) = call(
@@ -2388,7 +2303,7 @@ mod tests {
                 json!({"model": "bad-request", "input": "hi", "stream": true}),
             )
             .await;
-            assert_eq!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::BAD_REQUEST);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(!app.circuit_breaker.read().await.is_open);
