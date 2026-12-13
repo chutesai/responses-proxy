@@ -109,6 +109,7 @@ Key behaviours:
 - **MCP tool results**: Accepts `role:"tool"` messages with `content:[{type:"output", content_type, body}]` per MCP spec, plus legacy `function_call_output` blocks for backward compat.
 - **Reasoning models**: Captures `reasoning_content`, emits `<think>`-compatible events, and surfaces reasoning output items alongside final content.
 - **Responses parity**: Accepts modern Responses parameters like `include`, `stream_options`, `text.format`, `top_logprobs`, and `user`, forwarding structured-output formats and logprob hints to the backend while warning (or rejecting) unsupported knobs such as `background`, `prompt` templates, and `service_tier`.
+- **Errors**: A request the backend rejects gets the backend's HTTP status and an OpenAI error body, with or without `stream: true`. A failure after the stream started ends it with `response.failed`, whose `response.error` carries the backend's message.
 - **File inputs**: Rejects `input_file` content parts with a clear error because the Chat Completions backend cannot dereference OpenAI file IDs; clients must inline file contents before sending.
 - **No persistence**: The optional `store` flag is accepted but ignored; a warning is logged when provided.
 - **Fragmentation safety**: Buffers tool arguments arriving before function names to ensure correct event ordering.

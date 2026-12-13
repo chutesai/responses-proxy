@@ -797,6 +797,8 @@ pub async fn create_response(
         let mut reasoning_item_id: Option<String> = None;
         let mut done = false;
         let mut final_status = "completed";
+        // Why the backend failed after the stream started, sent as response.failed.
+        let mut stream_error: Option<String> = None;
         let mut total_input_tokens = 0u32;
         let mut total_output_tokens = 0u32;
         let mut backend_chunk_num = 0u32;
@@ -815,6 +817,8 @@ pub async fn create_response(
                 Ok(chunk) => chunk,
                 Err(e) => {
                     log::error!("❌ Error reading chunk from stream: {}", e);
+                    final_status = "failed";
+                    stream_error = Some("The backend stream was interrupted.".to_string());
                     break;
                 }
             };
@@ -849,6 +853,7 @@ pub async fn create_response(
                 if let Some(error) = &chunk.error {
                     log::error!("❌ Backend returned error in chunk: {:?}", error);
                     final_status = "failed";
+                    stream_error = Some(stream_error_message(error));
                     done = true;
                     break;
                 }
@@ -1322,6 +1327,23 @@ pub async fn create_response(
             }
         }
 
+        // The Chutes API reports a failure after the stream started as a bare JSON object at
+        // the end of the stream, with no `data:` prefix or line ending.
+        if !done && stream_error.is_none() {
+            if let Some(error) = sse_parser
+                .take_unterminated()
+                .and_then(|rest| serde_json::from_str::<Value>(&rest).ok())
+                .and_then(|value| value.get("error").cloned())
+            {
+                log::error!(
+                    "❌ Backend reported an error at the end of the stream: {:?}",
+                    error
+                );
+                final_status = "failed";
+                stream_error = Some(stream_error_message(&error));
+            }
+        }
+
         // Send reasoning.done event if reasoning was emitted
         if reasoning_started {
             let reasoning_done_event = StreamEvent {
@@ -1643,7 +1665,10 @@ pub async fn create_response(
             object: "response".to_string(),
             created_at,
             status: final_status.to_string(),
-            error: None,
+            error: stream_error.map(|message| crate::models::ResponseError {
+                code: "server_error".to_string(),
+                message,
+            }),
             incomplete_details,
             model: Some(model_for_response.to_string()),
             output: output_items,
@@ -1685,8 +1710,13 @@ pub async fn create_response(
             service_tier: req_service_tier.clone(),
         };
 
+        let final_event_type = if final_status == "failed" {
+            "response.failed"
+        } else {
+            "response.completed"
+        };
         let completed_event = StreamEvent {
-            type_: "response.completed".to_string(),
+            type_: final_event_type.to_string(),
             event_id: None,
             response_id: None,
             response: Some(final_response.clone()),
@@ -1786,6 +1816,21 @@ fn openai_error_response(status: StatusCode, message: &str) -> axum::response::R
         }
     });
     (status, Json(body)).into_response()
+}
+
+/// The message of an error the backend sent after the stream started: the error string
+/// itself, or the error object's `message` (then `type`).
+fn stream_error_message(error: &Value) -> String {
+    if let Some(message) = error.as_str() {
+        return message.to_string();
+    }
+    error
+        .get("message")
+        .or_else(|| error.get("type"))
+        .and_then(Value::as_str)
+        .filter(|message| !message.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| error.to_string())
 }
 
 /// The message in a backend error body: OpenAI-style `{"error": {"message": ...}}`, or the
@@ -2089,6 +2134,17 @@ mod tests {
             model => {
                 let body = if model == "midstream-error" {
                     sse_body(&[json!({"error": {"message": "engine crashed"}})])
+                } else if model == "midstream-bare" {
+                    // The Chutes API reports a failure after the stream started as a bare
+                    // JSON object at the end of the stream, with no `data:` prefix.
+                    format!(
+                        "data: {}\n\n{}",
+                        chunk(
+                            json!([{"index": 0, "delta": {"role": "assistant", "content": "par"}}]),
+                            None,
+                        ),
+                        json!({"error": "Unhandled exception during response stream: failed"}),
+                    )
                 } else if model == "split-tool-call" {
                     // As Kimi-K2.7-Code streams a call: the argument delta repeats
                     // "id": "" and "name": "".
@@ -2280,18 +2336,71 @@ mod tests {
         }
     }
 
+    fn final_event(body: &str) -> Value {
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect();
+        events
+            .into_iter()
+            .rfind(|event| {
+                matches!(
+                    event["type"].as_str(),
+                    Some("response.completed" | "response.failed" | "response.incomplete")
+                )
+            })
+            .expect("a final response event")
+    }
+
+    #[tokio::test]
+    async fn streaming_midstream_failure_is_a_response_failed_event() {
+        let (app, _) = test_app(false).await;
+        for (model, message) in [
+            ("midstream-error", "engine crashed"),
+            (
+                "midstream-bare",
+                "Unhandled exception during response stream: failed",
+            ),
+        ] {
+            let (status, content_type, body) =
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+
+            assert_eq!(status, StatusCode::OK, "{model}");
+            assert!(content_type.starts_with("text/event-stream"), "{model}");
+            assert!(!body.contains("\"type\":\"response.completed\""), "{model}");
+            let failed = final_event(&body);
+            assert_eq!(failed["type"], "response.failed", "{model}");
+            assert_eq!(failed["response"]["status"], "failed", "{model}");
+            assert_eq!(
+                failed["response"]["error"]["code"], "server_error",
+                "{model}"
+            );
+            assert_eq!(failed["response"]["error"]["message"], message, "{model}");
+        }
+    }
+
     #[tokio::test]
     async fn non_streaming_midstream_failure_is_an_error() {
         let (app, _) = test_app(false).await;
-        let (status, _, body) = call(
-            &app,
-            json!({"model": "midstream-error", "input": "hi", "stream": false}),
-        )
-        .await;
+        for (model, message) in [
+            ("midstream-error", "engine crashed"),
+            (
+                "midstream-bare",
+                "Unhandled exception during response stream: failed",
+            ),
+        ] {
+            let (status, _, body) = call(
+                &app,
+                json!({"model": model, "input": "hi", "stream": false}),
+            )
+            .await;
 
-        assert_eq!(status, StatusCode::BAD_GATEWAY);
-        let error: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(error["error"]["type"], "server_error");
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{model}");
+            let error: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(error["error"]["type"], "server_error", "{model}");
+            assert_eq!(error["error"]["message"], message, "{model}");
+        }
     }
 
     #[tokio::test]

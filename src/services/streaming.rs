@@ -70,4 +70,11 @@ impl SseEventParser {
 
         out
     }
+
+    /// Text after the last line ending, if any: a trailing line the server didn't terminate.
+    pub fn take_unterminated(&mut self) -> Option<String> {
+        let rest = std::mem::take(&mut self.buf);
+        let rest = rest.trim();
+        (!rest.is_empty()).then(|| rest.to_string())
+    }
 }
