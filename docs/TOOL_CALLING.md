@@ -67,6 +67,34 @@ Full implementation of OpenAI Responses API tool calling (function calling) with
 }
 ```
 
+### Namespace Tools
+
+A `namespace` tool groups function tools; Codex CLI sends each MCP server's tools as one:
+
+```json
+{
+  "type": "namespace",
+  "name": "mcp__calc",
+  "description": "Integer arithmetic.",
+  "tools": [
+    {"type": "function", "name": "add", "description": "Add two integers.", "parameters": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}}
+  ]
+}
+```
+
+Chat Completions has no namespaces, so:
+
+- Each function of a namespace is sent to the backend as a function named `<namespace>__<name>` (`mcp__calc__add`), with its own description and parameters. A namespace whose name already ends in `__` is not given a second separator. A name that is already taken (by a top-level function, or by a function of another namespace) gets the first free suffix `_2`, `_3`, ...
+- Backend names follow the Chat Completions rule for function names: at most 64 characters from `[A-Za-z0-9_-]`. Other characters become `_` (`crm.prod` and `lookup` give `crm_prod__lookup`), and a longer name is cut to 64 characters, its suffix included.
+- The descriptions of the namespaces are added to the system message once, under "Function namespaces".
+- A call to `mcp__calc__add` reaches the client as `{"type": "function_call", "namespace": "mcp__calc", "name": "add", ...}` in `response.output_item.added`, `response.output_item.done` and the final response's `output`. Only the backend names of the request's own namespace functions are split; any other name is passed through as it is.
+- `function_call` items in the input that carry a `namespace` are sent to the backend under the same backend name, and so are `function_call_output` items that name their function and namespace. A call to a namespace that the request no longer sends gets a backend name that no offered function has, so its history does not read as a call to another function.
+- A `tool_choice` that forces a function, as `{"type": "function", "name": ...}` (with `namespace` for a namespace's function) or as `{"type": "function", "function": {"name": ...}}`, is sent with the function's backend name. A name without a namespace that only one namespace's function has is that function.
+- A namespace member with `strict: null` or a namespace with `description: null` is read as if the field were absent; a member that does not parse is skipped, not the whole namespace.
+- Only `function` members are sent; other member types (such as `custom`) are skipped, as top-level ones are.
+
+The mapping is built from the tools of each request, which clients send with every turn, so the proxy stays stateless.
+
 ## XML-Style Compatibility Layer
 
 Some upstream providers still emit ad-hoc XML wrappers for tool calls (for example `<function=apply_patch>` blocks). The proxy detects these fragments in assistant deltas, strips them from the visible text, and emits proper `function_call` items with JSON arguments. This conversion is guarded so that:
