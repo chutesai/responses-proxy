@@ -525,7 +525,7 @@ pub struct TokenDetails {
 
 // ---------- Streaming Events ----------
 
-#[derive(Serialize, Debug)]
+#[derive(Serialize, Debug, Default)]
 pub struct StreamEvent {
     #[serde(rename = "type")]
     pub type_: String,
@@ -559,4 +559,7 @@ pub struct StreamEvent {
     // For error events
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ResponseError>,
+    /// The content part of `response.content_part.added` and `.done`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<Value>,
 }
