@@ -1875,10 +1875,11 @@ async fn respond(
 
         log::debug!("🏁 Streaming task completed");
 
-        // A stream the backend broke off is a backend failure, as a 5xx answer is.
-        if failed {
-            record_circuit_breaker_failure(app.circuit_breaker.clone());
-        } else {
+        // A stream that failed leaves the circuit breaker as it is: it is not a success, and it
+        // does not count as a failure either. The breaker covers the whole proxy, while the
+        // backend routes requests across many instances, so a few failed streams from one bad
+        // instance must not block every request.
+        if !failed {
             let cb_clone = app.circuit_breaker.clone();
             tokio::spawn(async move {
                 cb_clone.write().await.record_success();
@@ -3129,18 +3130,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stream_that_fails_midway_counts_as_a_backend_failure() {
+    async fn a_stream_that_fails_midway_neither_opens_nor_resets_the_breaker() {
         let (app, _) = test_app(true).await;
-        for model in [
-            "server-fail",
-            "server-fail",
-            "server-fail",
-            "server-fail",
-            "midstream-error",
-        ] {
-            call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let send = |model: &'static str| {
+            let app = app.clone();
+            async move {
+                call(&app, json!({"model": model, "input": "hi", "stream": true})).await;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        for _ in 0..4 {
+            send("server-fail").await;
         }
+        // Five failed streams after four failed requests: not counted, so the breaker stays
+        // closed, and not a success, so the four failures still count.
+        for _ in 0..5 {
+            send("midstream-error").await;
+        }
+        assert!(!app.circuit_breaker.read().await.is_open);
+        send("server-fail").await;
         assert!(app.circuit_breaker.read().await.is_open);
     }
 }
