@@ -1,13 +1,5 @@
 use crate::models::ModelInfo;
 
-/// Format a backend error into a user-friendly message
-pub fn format_backend_error(error_msg: &str, _raw_body: &str) -> String {
-    format!(
-        "⚠️ Backend Error:\n\n{}\n\nPlease check your request parameters and try again.",
-        error_msg
-    )
-}
-
 /// Build a formatted model list for 404 responses
 pub fn build_model_list_content(requested_model: &str, models: &[ModelInfo]) -> String {
     let mut content = format!("❌ Model '{}' not found.\n\n", requested_model);
