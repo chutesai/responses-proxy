@@ -44,6 +44,9 @@ pub enum ResponseInputItem {
         #[serde(default)]
         id: Option<String>,
         name: String,
+        /// The namespace tool the function belongs to, if any.
+        #[serde(default)]
+        namespace: Option<String>,
         #[serde(default)]
         arguments: Option<String>,
     },
@@ -76,6 +79,9 @@ pub enum ResponseInputItem {
         /// Some clients echo the function name back on the output item.
         #[serde(default, alias = "tool")]
         name: Option<String>,
+        /// The namespace of `name`, if any.
+        #[serde(default)]
+        namespace: Option<String>,
     },
 }
 
@@ -149,6 +155,17 @@ pub enum Tool {
         type_: String,
         function: FunctionDef,
     },
+    /// Responses API namespace: {type: "namespace", name, description, tools: [function, ...]}.
+    /// The model calls its functions by their own names, and each call carries the namespace.
+    Namespace {
+        #[serde(rename = "type")]
+        type_: NamespaceType,
+        name: String,
+        #[serde(default, deserialize_with = "null_as_default")]
+        description: String,
+        #[serde(deserialize_with = "parseable_tools")]
+        tools: Vec<Tool>,
+    },
     /// Chat Completions format (also accepted by Responses API): {type: "function", name, description, parameters, strict}
     /// Also catches non-function tools like web_search, custom, etc.
     Flat {
@@ -160,17 +177,58 @@ pub enum Tool {
         description: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         parameters: Option<Value>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "null_as_default")]
         strict: bool,
         #[serde(flatten)]
         extra: Value,
     },
 }
 
+/// A field that may be `null` (as the Responses API allows for `strict` and the like), as its
+/// default value. Otherwise `null` fails a `Tool` variant, and an untagged enum falls through to
+/// the next one: a namespace with one such member would parse as a `Flat` tool and be dropped.
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// The members of a namespace tool that parse; one that does not is skipped, with a warning,
+/// instead of dropping the whole namespace.
+fn parseable_tools<'de, D>(deserializer: D) -> Result<Vec<Tool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Vec::<Value>::deserialize(deserializer)?
+        .into_iter()
+        .filter_map(
+            |member| match serde_json::from_value::<Tool>(member.clone()) {
+                Ok(tool) => Some(tool),
+                Err(err) => {
+                    log::warn!(
+                        "⚠️  Skipping a namespace member that does not parse ({err}): {member}"
+                    );
+                    None
+                }
+            },
+        )
+        .collect())
+}
+
+/// The `type` of a namespace tool; it matches only `"namespace"`.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+pub enum NamespaceType {
+    #[serde(rename = "namespace")]
+    Namespace,
+}
+
 impl Tool {
     pub fn type_(&self) -> &str {
         match self {
             Tool::Nested { type_, .. } => type_,
+            Tool::Namespace { .. } => "namespace",
             Tool::Flat { type_, .. } => type_,
         }
     }
@@ -178,6 +236,13 @@ impl Tool {
     pub fn function_def(&self) -> FunctionDef {
         match self {
             Tool::Nested { function, .. } => function.clone(),
+            Tool::Namespace {
+                name, description, ..
+            } => FunctionDef {
+                name: name.clone(),
+                description: Some(description.clone()),
+                parameters: Value::Object(serde_json::Map::new()),
+            },
             Tool::Flat {
                 name,
                 description,
@@ -231,6 +296,25 @@ pub struct FunctionDef {
 pub enum ToolChoice {
     String(String), // "auto", "none", "required"
     Specific(ToolChoiceSpecific),
+    Function(ToolChoiceFunction),
+}
+
+/// The Responses API's function choice, `{type: "function", name}`, with the `namespace` of a
+/// namespace tool's function, as `function_call` items carry it.
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct ToolChoiceFunction {
+    #[serde(rename = "type")]
+    pub type_: FunctionType,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// The `type` of a function choice; it matches only `"function"`.
+#[derive(Deserialize, Serialize, Debug, Clone, Copy)]
+pub enum FunctionType {
+    #[serde(rename = "function")]
+    Function,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -486,6 +570,9 @@ pub struct OutputItem {
     pub call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The namespace tool `name` belongs to, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<String>,
     // For function_call_output items
